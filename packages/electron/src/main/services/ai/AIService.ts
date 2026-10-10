@@ -1,6 +1,7 @@
 import { reservePromptAnswer } from './PromptAnswerReservation';
 import { warnIfUnpublished } from '@nimbalyst/runtime/sync/pushOutcome';
 import { sessionInbox } from './sessionInboxService';
+import { codexQuestionTurns } from './codexQuestionTurns';
 import { resolveProviderApiKey } from './resolveProviderApiKey';
 import { SAVED_CREDENTIAL, withoutProviderConfigCredentials } from '../../../shared/providerCredentials';
 import { getProviderCredentials } from '../credentials/providerCredentials';
@@ -526,9 +527,11 @@ export class AIService {
       return { success: true, method: 'terminal-ctrl-c' };
     }
 
+    const questionTurn = codexQuestionTurns.current(sessionId);
     await sessionInbox.end(sessionInbox.current(sessionId), false).catch(err => logger.main.error('[AIService] Inbox retirement failed during interruption:', err));
     const provider = ProviderFactory.getProvider(session.provider as AIProviderType, sessionId);
     if (!provider) {
+      await codexQuestionTurns.end(questionTurn).catch(err => logger.main.error('[AIService] Question retirement failed during interruption:', err));
       return { success: false, error: 'No active provider for session' };
     }
 
@@ -548,6 +551,10 @@ export class AIService {
     }
 
     const result = await provider.interruptCurrentTurn();
+    // The provider abort can resolve before its stream reaches finally. Retire
+    // the question turn before returning so a redirect or queued prompt cannot
+    // race that cleanup and mistake the interrupted turn for an active one.
+    await codexQuestionTurns.end(questionTurn).catch(err => logger.main.error('[AIService] Question retirement failed during interruption:', err));
     logger.main.info(`[AIService] Interrupted current turn for session ${sessionId} (method=${result.method})`);
 
     // A session stuck at running/streaming with no turn behind it -- because
