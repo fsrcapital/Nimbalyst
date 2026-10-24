@@ -4,6 +4,7 @@ export interface WorkflowSource<Reason extends string = string> {
   nextAction: string;
   waitingOn: string;
   attentionReasons: readonly Reason[];
+  cacheWarmEnabled?: boolean;
 }
 
 export interface WorkflowDraft<Reason extends string = string> {
@@ -12,6 +13,7 @@ export interface WorkflowDraft<Reason extends string = string> {
   nextAction: string;
   waitingOn: string;
   attentionReasons: Reason[];
+  cacheWarmEnabled: boolean;
 }
 
 export function startWorkflowDraft<Reason extends string>(
@@ -23,6 +25,7 @@ export function startWorkflowDraft<Reason extends string>(
     nextAction: session.nextAction,
     waitingOn: session.waitingOn,
     attentionReasons: [...session.attentionReasons],
+    cacheWarmEnabled: session.cacheWarmEnabled === true,
   };
 }
 

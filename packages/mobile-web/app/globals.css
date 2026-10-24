@@ -1312,7 +1312,7 @@ textarea:focus-visible {
 }
 
 .workflow-form textarea,
-.workflow-form input {
+.workflow-form input:not([type="checkbox"]) {
   width: 100%;
   margin-top: 7px;
   border: 1px solid #35313d;
@@ -1329,6 +1329,30 @@ textarea:focus-visible {
   border: 0;
   padding: 0;
   margin: 2px 0 0;
+}
+
+.workflow-form .cache-warm-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  color: var(--ink);
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.cache-warm-control input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--purple);
+}
+
+.cache-warm-help {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .reason-grid {

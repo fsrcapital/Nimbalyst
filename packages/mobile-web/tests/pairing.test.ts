@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { decryptText, deriveEncryptionKey } from "../lib/crypto.ts";
 import { accountFromPayload, parsePairingPayload, syncHttpOrigin } from "../lib/pairing.ts";
-import { cancelGatewaySession, createGatewaySession, getGatewayTranscript, listGatewaySessionCreationOptions, listGatewayWorkspaces, normalizeGatewayUrl, respondGatewayPrompt } from "../lib/gateway.ts";
+import { cancelGatewaySession, createGatewaySession, getGatewayTranscript, listGatewaySessionCreationOptions, listGatewayWorkspaces, normalizeGatewayUrl, respondGatewayPrompt, setGatewayCacheWarm } from "../lib/gateway.ts";
 import { chooseWorkspacePath, sessionsForWorkspace, withWorkspacePath, workspacePathFromUrl } from "../lib/workspaceView.ts";
 import { draftForSession, patchWorkflowDraft, startWorkflowDraft } from "../lib/workflowDraft.ts";
 import { formatSessionPhase } from "../lib/sessionPhase.ts";
@@ -370,10 +370,12 @@ test("keeps unsaved workflow text when a live session refresh arrives", () => {
     nextAction: "Saved action",
     waitingOn: "",
     attentionReasons: ["review"],
+    cacheWarmEnabled: false,
   };
   const draft = patchWorkflowDraft(startWorkflowDraft(original), {
     myNotes: "A longer note that is still being typed",
     nextAction: "Run the focused regression test",
+    cacheWarmEnabled: true,
   });
   const refreshed = {
     ...original,
@@ -382,6 +384,39 @@ test("keeps unsaved workflow text when a live session refresh arrives", () => {
   };
 
   assert.deepEqual(draftForSession(refreshed, draft), draft);
+  assert.equal(draft.cacheWarmEnabled, true);
+  assert.equal(draftForSession({ ...refreshed, id: "session-2" }, draft).cacheWarmEnabled, false);
+  assert.equal(startWorkflowDraft({ ...original, cacheWarmEnabled: true }).cacheWarmEnabled, true);
+});
+
+test("saves and clears cache warming through the desktop gateway and reports failures", async () => {
+  const account = accountFromPayload(parsePairingPayload(JSON.stringify({
+    ...payload,
+    version: 6,
+    remoteGateway: { port: 3457, token: "a".repeat(64), pwaUrl: "https://nimbalyst-command-center.fsrcapital.chatgpt.site", workspaces: [] },
+  }), future - 1), 123);
+  account.remoteGateway!.url = "https://desktop.tail1234.ts.net";
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const enabled of [true, false]) {
+      globalThis.fetch = async (url, init) => {
+        assert.equal(url, "https://desktop.tail1234.ts.net/remote/v1/sessions/session%2F1/cache-warm");
+        assert.equal(init?.method, "POST");
+        assert.equal((init?.headers as Record<string, string>).Authorization, `Bearer ${"a".repeat(64)}`);
+        assert.deepEqual(JSON.parse(String(init?.body)), { workspacePath: "C:\\Code\\Nimbalyst", enabled });
+        return Response.json({ cacheWarmEnabled: enabled, cacheWarmNextAt: enabled ? 1234 : null });
+      };
+      assert.deepEqual(await setGatewayCacheWarm(account, "C:\\Code\\Nimbalyst", "session/1", enabled), {
+        cacheWarmEnabled: enabled, cacheWarmNextAt: enabled ? 1234 : null,
+      });
+    }
+    globalThis.fetch = async () => Response.json({ error: "Session not found" }, { status: 400 });
+    await assert.rejects(setGatewayCacheWarm(account, "C:\\Code\\Nimbalyst", "session-1", true), /Session not found/);
+    globalThis.fetch = async () => Response.json({ success: true });
+    await assert.rejects(setGatewayCacheWarm(account, "C:\\Code\\Nimbalyst", "session-1", true), /Update Nimbalyst/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("formats desktop Kanban phases for compact PWA badges", () => {

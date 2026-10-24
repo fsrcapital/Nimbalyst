@@ -29,6 +29,7 @@ import { GitWorktreeService } from "../services/GitWorktreeService";
 import { MetaAgentService } from "../services/MetaAgentService";
 import { claudeUsageService } from "../services/ClaudeUsageService";
 import { codexUsageService } from "../services/CodexUsageService";
+import { SessionCacheWarmScheduler } from "../services/SessionCacheWarmScheduler";
 import { listRemoteGatewayWorkspaces } from "./remoteGatewayWorkspaceAccess";
 import {
   getWebPushPublicKey,
@@ -290,6 +291,13 @@ const routeRemoteGatewayRequest = createRemoteGatewayRouter({
   respondToPrompt: async (workspacePath, input) => parseToolJson(
     await dispatchMetaAgentTool('respond_to_prompt', remoteGatewayCallerId, workspacePath, input),
   ),
+  setCacheWarm: async (workspacePath, sessionId, enabled) => {
+    const session = await AISessionsRepository.get(sessionId);
+    if (!session || session.workspacePath !== workspacePath) {
+      throw new Error(`Session ${sessionId} not found.`);
+    }
+    return SessionCacheWarmScheduler.getInstance().setEnabled(sessionId, enabled);
+  },
   updateWorkflow: async (workspacePath, sessionId, workflow) => {
     const session = await AISessionsRepository.get(sessionId);
     if (!session || session.workspacePath !== workspacePath) {

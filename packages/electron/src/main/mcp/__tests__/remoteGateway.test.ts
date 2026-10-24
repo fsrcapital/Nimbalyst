@@ -29,6 +29,7 @@ function dependencies(): RemoteGatewayDependencies {
     getTranscript: vi.fn(async () => ({ messages: [], cursor: 0, truncated: false })),
     sendPrompt: vi.fn(async () => ({ sessionId: 'session-1', processingTriggered: true })),
     cancelSession: vi.fn(async () => ({ sessionId: 'session-1', success: true })),
+    setCacheWarm: vi.fn(async () => ({ cacheWarmEnabled: false, cacheWarmNextAt: null })),
     respondToPrompt: vi.fn(async () => ({ sessionId: 'session-1', success: true })),
     updateWorkflow: vi.fn(async () => ({ sessionId: 'session-1', success: true })),
     getUsage: vi.fn(async () => ({
@@ -149,6 +150,33 @@ describe('remote gateway', () => {
       title: 'Remote build',
       useWorktree: true,
     });
+  });
+
+  it('forwards cache warming changes only for an authorized workspace and a boolean setting', async () => {
+    const setCacheWarm = vi.fn(async (_workspace: string, _session: string, enabled: boolean) => ({
+      cacheWarmEnabled: enabled,
+      cacheWarmNextAt: enabled ? 1234 : null,
+    }));
+    const router = createRemoteGatewayRouter({ ...dependencies(), setCacheWarm });
+    const request = {
+      method: 'POST',
+      pathname: '/remote/v1/sessions/session-1/cache-warm',
+      origin: allowedOrigin,
+      token: deriveRemoteGatewayToken(seed),
+    };
+    for (const enabled of [true, false]) {
+      await expect(router({ ...request, body: { workspacePath: 'C:\\Code\\Nimbalyst', enabled } }))
+        .resolves.toMatchObject({ status: 200, body: { cacheWarmEnabled: enabled } });
+      expect(setCacheWarm).toHaveBeenLastCalledWith('C:\\Code\\Nimbalyst', 'session-1', enabled);
+    }
+    setCacheWarm.mockClear();
+    await expect(router({ ...request, body: { workspacePath: 'C:\\Code\\Other', enabled: true } }))
+      .resolves.toMatchObject({ status: 403 });
+    for (const enabled of ['false', 1, null, undefined]) {
+      await expect(router({ ...request, body: { workspacePath: 'C:\\Code\\Nimbalyst', enabled } }))
+        .resolves.toMatchObject({ status: 400 });
+    }
+    expect(setCacheWarm).not.toHaveBeenCalled();
   });
 
   it('registers web push subscriptions without requiring a workspace body', async () => {

@@ -15,6 +15,7 @@ import {
   getGatewayTranscript,
   respondGatewayPrompt,
   sendGatewayPrompt,
+  setGatewayCacheWarm,
   updateGatewayWorkflow,
   type GatewaySession,
   type GatewayCreatedSession,
@@ -64,6 +65,8 @@ type Session = {
   nextAction: string;
   waitingOn: string;
   attentionReasons: AttentionReason[];
+  cacheWarmEnabled?: boolean;
+  cacheWarmNextAt?: number | null;
   workspacePath: string;
 };
 
@@ -249,6 +252,8 @@ function toSession(session: GatewaySession, workspacePath: string, project: stri
     nextAction: session.nextAction ?? "",
     waitingOn: session.waitingOn ?? "",
     attentionReasons: reasons,
+    cacheWarmEnabled: session.cacheWarmEnabled === true,
+    cacheWarmNextAt: session.cacheWarmNextAt,
     workspacePath,
   };
 }
@@ -1086,7 +1091,7 @@ export default function NimbalystMobile() {
       attentionReasons: workflowValues.attentionReasons,
     };
     if (!pairing?.account.remoteGateway?.url || demoMode) {
-      updateSelected(workflowPatch);
+      updateSelected({ ...workflowPatch, cacheWarmEnabled: workflowValues.cacheWarmEnabled });
       setEditing(false);
       setWorkflowDraft(null);
       return;
@@ -1100,6 +1105,15 @@ export default function NimbalystMobile() {
         selectedSession.id,
         workflowPatch,
       );
+      if (workflowValues.cacheWarmEnabled !== (selectedSession.cacheWarmEnabled === true)) {
+        const policy = await setGatewayCacheWarm(
+          pairing.account,
+          selectedSession.workspacePath,
+          selectedSession.id,
+          workflowValues.cacheWarmEnabled,
+        );
+        updateSelected(policy);
+      }
       updateSelected(workflowPatch);
       setEditing(false);
       setWorkflowDraft(null);
@@ -1535,6 +1549,21 @@ export default function NimbalystMobile() {
                   />
                 </label>
                 <fieldset>
+                  <legend>Prompt Cache</legend>
+                  <label className="cache-warm-control">
+                    <input
+                      type="checkbox"
+                      checked={workflowValues?.cacheWarmEnabled ?? false}
+                      onChange={(event) => updateDraft({ cacheWarmEnabled: event.target.checked })}
+                      disabled={workflowSaving}
+                    />
+                    Keep Warm Until Unchecked
+                  </label>
+                  <p className="cache-warm-help">
+                    Runs a small automatic refresh before the one-hour cache expires. Keep Nimbalyst running on your desktop. Refreshes use tokens.
+                  </p>
+                </fieldset>
+                <fieldset>
                   <legend>Needs Attention</legend>
                   <div className="reason-grid">
                     {(Object.keys(attentionLabels) as AttentionReason[]).map((reason) => (
@@ -1565,6 +1594,14 @@ export default function NimbalystMobile() {
                 <div>
                   <span>Waiting On</span>
                   <p>{selectedSession.waitingOn || "Nothing right now."}</p>
+                </div>
+                <div>
+                  <span>Prompt Cache</span>
+                  <p>{selectedSession.cacheWarmEnabled
+                    ? selectedSession.cacheWarmNextAt
+                      ? `Keeping warm · Next refresh around ${new Date(selectedSession.cacheWarmNextAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                      : "Keeping warm until unchecked"
+                    : "Cache warming is off."}</p>
                 </div>
               </div>
             )}

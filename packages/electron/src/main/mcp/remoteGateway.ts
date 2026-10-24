@@ -30,6 +30,7 @@ export interface RemoteGatewayDependencies {
   getTranscript(workspacePath: string, sessionId: string): Promise<unknown>;
   sendPrompt(workspacePath: string, sessionId: string, prompt: string): Promise<unknown>;
   cancelSession(workspacePath: string, sessionId: string): Promise<unknown>;
+  setCacheWarm(workspacePath: string, sessionId: string, enabled: boolean): Promise<unknown>;
   respondToPrompt(
     workspacePath: string,
     input: {
@@ -222,7 +223,7 @@ export function createRemoteGatewayRouter(deps: RemoteGatewayDependencies) {
         };
       }
 
-      const sessionRoute = request.pathname.match(/^\/remote\/v1\/sessions\/([^/]+)\/(result|transcript|prompts|workflow|cancel)$/);
+      const sessionRoute = request.pathname.match(/^\/remote\/v1\/sessions\/([^/]+)\/(result|transcript|prompts|workflow|cancel|cache-warm)$/);
       if (request.method === 'POST' && sessionRoute) {
         const sessionId = decodeURIComponent(sessionRoute[1]);
         if (sessionRoute[2] === 'result') {
@@ -237,6 +238,10 @@ export function createRemoteGatewayRouter(deps: RemoteGatewayDependencies) {
         }
         if (sessionRoute[2] === 'cancel') {
           return { status: 200, body: await deps.cancelSession(workspacePath, sessionId) };
+        }
+        if (sessionRoute[2] === 'cache-warm') {
+          if (typeof body.enabled !== 'boolean') throw new Error('enabled must be true or false.');
+          return { status: 200, body: await deps.setCacheWarm(workspacePath, sessionId, body.enabled) };
         }
 
         const reasons = body.attentionReasons;

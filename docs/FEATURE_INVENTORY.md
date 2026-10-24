@@ -272,6 +272,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Browse workspace session hierarchies and transcripts, see live execution/subagent state, and filter sessions that need attention
 - Start desktop-backed Claude or Codex sessions (including isolated worktrees), send follow-up prompts, cancel running work, and answer permission, plan-approval, and question prompts
 - Edit session phase and personal workflow metadata (notes, next action, waiting-on context, and attention reasons), with web push notifications for waiting sessions
+- Enable or disable desktop-managed prompt-cache warming from the session workflow form; the desktop must remain running for automatic refreshes
 
 ## Mobile (Android)
 

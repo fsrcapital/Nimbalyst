@@ -19,6 +19,8 @@ export type GatewaySession = {
   needsAttention?: boolean;
   hasPendingInteractivePrompt?: boolean;
   activeSubagentCount?: number;
+  cacheWarmEnabled?: boolean;
+  cacheWarmNextAt?: number | null;
   gitLocation?: {
     kind: "main" | "worktree";
     name: string;
@@ -169,7 +171,7 @@ async function request<T>(account: PairingAccount, path: string, body?: Record<s
       "The desktop gateway returned an unexpected response. Check that Tailscale points to the Nimbalyst fork on port 3457.",
     );
   }
-  if (!response.ok) throw new Error(payload.error ?? `Desktop gateway returned ${response.status}.`);
+  if (!response.ok) throw new Error((payload as { error?: string }).error ?? `Desktop gateway returned ${response.status}.`);
   return payload as T;
 }
 
@@ -271,6 +273,23 @@ export async function updateGatewayWorkflow(
   workflow: Pick<GatewaySession, "myNotes" | "nextAction" | "waitingOn" | "attentionReasons">,
 ): Promise<void> {
   await request(account, `/sessions/${encodeURIComponent(sessionId)}/workflow`, { workspacePath, ...workflow });
+}
+
+export async function setGatewayCacheWarm(
+  account: PairingAccount,
+  workspacePath: string,
+  sessionId: string,
+  enabled: boolean,
+): Promise<{ cacheWarmEnabled: boolean; cacheWarmNextAt: number | null }> {
+  const policy = await request<{ cacheWarmEnabled?: boolean; cacheWarmNextAt?: number | null }>(
+    account,
+    `/sessions/${encodeURIComponent(sessionId)}/cache-warm`,
+    { workspacePath, enabled },
+  );
+  if (typeof policy.cacheWarmEnabled !== "boolean") {
+    throw new Error("The desktop does not support cache warming. Update Nimbalyst and try again.");
+  }
+  return { cacheWarmEnabled: policy.cacheWarmEnabled, cacheWarmNextAt: policy.cacheWarmNextAt ?? null };
 }
 
 export async function getGatewayTranscript(
