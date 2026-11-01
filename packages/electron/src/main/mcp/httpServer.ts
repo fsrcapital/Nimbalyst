@@ -1,4 +1,8 @@
 import { handleConsumeSessionInbox } from './tools/consumeSessionInbox';
+import { createBotGatewayHttpHandler } from './botGatewayHttp';
+import { isBotGatewayPath } from './botGateway';
+import { getBotAccess } from '../services/botAccessStore';
+import type { RemoteGatewayDependencies } from './remoteGateway';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -199,7 +203,7 @@ function parseToolJson(value: string): unknown {
   }
 }
 
-const routeRemoteGatewayRequest = createRemoteGatewayRouter({
+const remoteGatewayDependencies: RemoteGatewayDependencies = {
   getToken: () => deriveRemoteGatewayToken(getCredentials().encryptionKeySeed),
   listWorkspaces: async () => listRemoteGatewayWorkspaces(),
   listSessions: async (workspacePath) => {
@@ -318,7 +322,17 @@ const routeRemoteGatewayRequest = createRemoteGatewayRouter({
   getWebPushPublicKey,
   subscribeWebPush,
   unsubscribeWebPush,
-});
+};
+const routeRemoteGatewayRequest = createRemoteGatewayRouter(remoteGatewayDependencies);
+const handleBotGatewayHttp = createBotGatewayHttpHandler(getBotAccess, (bot) => ({
+  ...remoteGatewayDependencies,
+  createSession: (workspacePath, input) => MetaAgentService.getInstance().createRemoteSession(workspacePath, input, {
+    actor: 'agent', origin: 'automation', originConversationId: `bot:${bot.id}`,
+  }),
+  sendPrompt: async (workspacePath, sessionId, prompt) => parseToolJson(
+    await dispatchMetaAgentTool('send_prompt', `bot:${bot.id}`, workspacePath, { sessionId, prompt }),
+  ),
+}));
 
 // Store the HTTP server instance
 let httpServerInstance: any = null;
@@ -963,6 +977,11 @@ async function tryCreateServer(port: number): Promise<any> {
         const parsedUrl = parseUrl(req.url || "", true);
         const pathname = parsedUrl.pathname;
         const mcpSessionIdHeader = getMcpSessionIdHeader(req);
+
+        if (isBotGatewayPath(pathname)) {
+          await handleBotGatewayHttp(req, res, pathname!);
+          return;
+        }
 
         if (isRemoteGatewayPath(pathname)) {
           const originHeader = req.headers.origin;

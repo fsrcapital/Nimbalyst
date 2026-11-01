@@ -343,6 +343,7 @@ export class MetaAgentService {
   public async createRemoteSession(
     workspaceId: string,
     input: RemoteSessionCreationInput,
+    provenance: PromptProvenance = { actor: 'human', origin: 'mobile' },
   ): Promise<{
     sessionId: string;
     title: string;
@@ -390,12 +391,8 @@ export class MetaAgentService {
       hasBeenNamed: !!input.title?.trim(),
     } as any);
 
-    const promptProvenance: PromptProvenance = {
-      actor: 'human',
-      origin: 'mobile',
-    };
     await this.aiService.queuePromptForSession(sessionId, resolved.prompt, undefined, {
-      promptProvenance,
+      promptProvenance: provenance,
     });
 
     for (const window of BrowserWindow.getAllWindows()) {

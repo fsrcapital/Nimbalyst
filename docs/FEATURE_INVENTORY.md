@@ -274,6 +274,13 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Edit session phase and personal workflow metadata (notes, next action, waiting-on context, and attention reasons), with web push notifications for waiting sessions
 - Enable or disable desktop-managed prompt-cache warming from the session workflow form; the desktop must remain running for automatic refreshes
 
+## Remote Bot Connections
+
+- External bots can delegate tasks to desktop-backed Claude or Codex over the private HTTPS gateway, exchange follow-ups, poll conversation/results after reconnecting, and answer pending AskUserQuestion prompts
+- Create and revoke dedicated bot credentials in Settings → Web App; each connection has its own project allowlist and can access only the sessions it creates, with isolated Git worktrees by default
+- Task and follow-up request IDs prevent duplicate execution on retries; permission and plan approvals remain human-only, and rich forms and commit proposals use the desktop UI
+- Requires an awake, running desktop and a reachable gateway (such as the existing Tailscale HTTPS setup); includes a dependency-free workstation client and [integration guide](BOT_CONNECTIONS.md)
+
 ## Mobile (Android)
 
 Companion app; pairs with a desktop over encrypted sync. Voice mode is not included on Android.

@@ -149,6 +149,16 @@ export function createRemoteGatewayRouter(deps: RemoteGatewayDependencies) {
       return error(401, 'The desktop pairing credential is invalid or has been revoked.');
     }
 
+    return dispatchRemoteGatewayRequest(deps, request);
+  };
+}
+
+/** Internal operations shared by authenticated browser and scoped bot transports.
+ * Callers must authenticate and authorize the request before dispatching. */
+export async function dispatchRemoteGatewayRequest(
+  deps: RemoteGatewayDependencies,
+  request: RemoteGatewayRequest,
+): Promise<RemoteGatewayResponse> {
     try {
       const workspaces = await deps.listWorkspaces();
       if (request.method === 'GET' && request.pathname === `${REMOTE_GATEWAY_PREFIX}/health`) {
@@ -278,5 +288,4 @@ export function createRemoteGatewayRouter(deps: RemoteGatewayDependencies) {
       console.error('[RemoteGateway] Request failed', caught);
       return error(400, caught instanceof Error ? caught.message : 'The remote gateway request was invalid.');
     }
-  };
 }

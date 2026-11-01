@@ -1,6 +1,7 @@
 import { refreshOrganizationDirectory } from '../../../store/listeners/stytchAuthListeners';
 import { organizationDirectoryStateAtom } from '../../../store/atoms/settingsDomains';
 import { DeviceInventoryPanel } from './DeviceInventoryPanel';
+import { BotConnectionsPanel } from './BotConnectionsPanel';
 import React, { useState, useEffect } from 'react';
 import { usePostHog } from 'posthog-js/react';
 import { useAtom, useAtomValue } from 'jotai';
@@ -683,6 +684,7 @@ export function SyncPanel({ section }: { section: PersonalSyncSection }) {
           </div>
       )}
       {/* Web App pairing stays separate from the native iOS flow. */}
+      {section === 'web' && <BotConnectionsPanel projects={projects} />}
       {section === 'web' && (
         <div className={`sync-web-section provider-panel-section py-4 mb-4 border-b border-[var(--nim-border)] last:border-b-0 last:mb-0 last:pb-0 ${sectionClass('web')}`}>
           <h4 className="provider-panel-section-title text-[15px] font-semibold mb-3 text-[var(--nim-text)]">Pair the Web App</h4>
