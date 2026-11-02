@@ -16,6 +16,7 @@ function setup() {
     getTranscript: vi.fn(async () => ({ messages: [], pendingPrompt: null })),
     sendPrompt: vi.fn(async () => ({ processingTriggered: true })),
     cancelSession: vi.fn(async () => ({ success: true })),
+    setCacheWarm: vi.fn(async (_workspace: string, _session: string, enabled: boolean) => ({ cacheWarmEnabled: enabled })),
     respondToPrompt: vi.fn(async () => ({ success: true })),
   } as unknown as RemoteGatewayDependencies;
   const router = createBotGatewayRouter(access, () => deps);
@@ -29,6 +30,28 @@ function setup() {
 }
 
 describe('bot gateway', () => {
+  it('toggles cache warming only for an authenticated bot-owned session with a boolean setting', async () => {
+    const s = setup();
+    await s.create();
+    const route = '/sessions/session-1/cache-warm';
+    for (const enabled of [true, false]) {
+      expect(await s.request(route, { workspacePath: '/project', enabled }))
+        .toMatchObject({ status: 200, body: { cacheWarmEnabled: enabled } });
+      expect(s.deps.setCacheWarm).toHaveBeenLastCalledWith('/project', 'session-1', enabled);
+    }
+    vi.mocked(s.deps.setCacheWarm).mockClear();
+    for (const enabled of [undefined, null, 'true', 1]) {
+      expect((await s.request(route, { workspacePath: '/project', enabled })).status).toBe(400);
+    }
+    expect((await s.request(route, { workspacePath: '/project', enabled: true }, s.other.token)).status).toBe(403);
+    expect((await s.request(route, { workspacePath: '/secret', enabled: true })).status).toBe(403);
+    expect((await s.request('/sessions/unknown/cache-warm', { workspacePath: '/project', enabled: true })).status).toBe(403);
+    expect((await s.router({ method: 'POST', pathname: `/bot/v1${route}`, origin: 'null', token: s.bot.token, body: { workspacePath: '/project', enabled: true } })).status).toBe(403);
+    s.access.revoke(s.bot.id);
+    expect((await s.request(route, { workspacePath: '/project', enabled: true })).status).toBe(401);
+    expect(s.deps.setCacheWarm).not.toHaveBeenCalled();
+  });
+
   it('persists hashes only, survives restart, and revokes immediately', async () => {
     const s = setup();
     expect(JSON.stringify(s.state())).not.toContain(s.bot.token);

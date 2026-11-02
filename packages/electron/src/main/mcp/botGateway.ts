@@ -25,7 +25,7 @@ export function createBotGatewayRouter(access: BotAccess, dependencies: (bot: Bo
     const suffix = request.pathname.slice(BOT_GATEWAY_PREFIX.length);
     if (request.method === 'GET' && suffix === '/health') return { status: 200, body: { status: 'ok', botId: bot.id, botName: bot.name } };
     if (request.method === 'GET' && suffix === '/workspaces') return { status: 200, body: { workspaces: bot.workspacePaths.map((p) => ({ path: p, name: path.basename(p) })) } };
-    const sessionRoute = suffix.match(/^\/sessions\/([^/]+)\/(result|transcript|events|prompts|cancel)$/);
+    const sessionRoute = suffix.match(/^\/sessions\/([^/]+)\/(result|transcript|events|prompts|cancel|cache-warm)$/);
     if (request.method !== 'POST' || (!sessionRoute && !['/session-options', '/sessions/create', '/sessions/list', '/prompts/respond'].includes(suffix))) return error(404, 'Bot API route not found.');
     const body = { ...record(request.body) };
     const workspacePath = body.workspacePath;

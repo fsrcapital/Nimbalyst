@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
-- External bots can delegate Claude and Codex tasks, exchange follow-ups, and read results through scoped desktop connections.
+- External bots can delegate Claude and Codex tasks, exchange follow-ups, read results, and control session cache warming through scoped desktop connections.
 - Claude Sonnet 5.5 is available in the Claude API, Claude Agent, and Claude Code CLI model pickers.
 - GPT-6.1 Sol is available for Codex sessions using ChatGPT accounts with reasoning levels through Ultra.
 - Sessions can keep their prompt cache warm until manually disabled from desktop or mobile PWA workflow forms, with the enabled state restored and synchronized for standalone and nested workstream sessions.

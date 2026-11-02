@@ -113,6 +113,18 @@ await nim.answer(workspacePath, sessionId, pendingPrompt.promptId, {
 
 Only the currently pending question can be answered. A stale/already-resolved question returns 409. Permission requests and plan approvals return 403 and must be handled by a person in Nimbalyst or the paired Web App. Rich structured input forms and commit proposals continue to use the desktop's existing interactive UI; the bot API's answer endpoint supports simple AskUserQuestion prompts. Existing project permission rules and any previously configured automation still apply to the coding agent.
 
+## Prompt-Cache Warming
+
+After creating a session, POST `/bot/v1/sessions/SESSION_ID/cache-warm` with the bot bearer token and a JSON body such as:
+
+```json
+{ "workspacePath": "C:\\Code\\MyProject", "enabled": true }
+```
+
+This controls the same **Keep warm until unchecked** setting as the desktop session workflow form. Send `enabled: false` to turn it off. The response includes `cacheWarmEnabled` and `cacheWarmNextAt`. Only sessions owned by this bot connection in an allowed project are accessible. Use `/bot/v1`, not the paired-browser `/remote/v1` endpoint, and omit the `Origin` header.
+
+The desktop must stay awake with Nimbalyst running for automatic refreshes, scheduled every 50 minutes. Refreshes use provider tokens; savings depend on later cache reuse. Warming stays enabled until turned off; archived sessions are not refreshed.
+
 ## API Contract
 
 All routes are relative to `/bot/v1`. Send `Authorization: Bearer BOT_TOKEN` on every request. POST bodies are JSON and are limited to 256 KiB. Machine requests must omit the browser `Origin` header. The API does not permit browser CORS access or accept PWA pairing tokens.
@@ -129,6 +141,7 @@ All routes are relative to `/bot/v1`. Send `Authorization: Bearer BOT_TOKEN` on 
 | POST | `/sessions/:id/transcript` | `workspacePath`; bounded transcript and supported pending prompt |
 | POST | `/sessions/:id/prompts` | `workspacePath`, `requestId`, `prompt`; enqueue a follow-up |
 | POST | `/sessions/:id/cancel` | `workspacePath`; cancel current work |
+| POST | `/sessions/:id/cache-warm` | `workspacePath`, `enabled` (boolean); enable or disable prompt-cache warming for this bot's session |
 | POST | `/prompts/respond` | `workspacePath`, `sessionId`, `promptId`, `promptType: "ask_user_question_request"`, `response: { answers: {...} }` |
 
 Use a distinct `requestId` for each new task or follow-up (1–200 ASCII letters, numbers, dots, colons, underscores or hyphens). Retry the same operation with the same ID and body after a network interruption; Nimbalyst reuses the saved response instead of executing it again. IDs are scoped to a bot connection across all its operations. Reusing an ID with different input returns 409.

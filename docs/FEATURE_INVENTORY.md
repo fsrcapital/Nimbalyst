@@ -276,6 +276,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 
 ## Remote Bot Connections
 
+- Bots can enable or disable desktop-managed prompt-cache warming for their own sessions, using the same persistent setting as the desktop workflow form
 - External bots can delegate tasks to desktop-backed Claude or Codex over the private HTTPS gateway, exchange follow-ups, poll conversation/results after reconnecting, and answer pending AskUserQuestion prompts
 - Create and revoke dedicated bot credentials in Settings → Web App; each connection has its own project allowlist and can access only the sessions it creates, with isolated Git worktrees by default
 - Task and follow-up request IDs prevent duplicate execution on retries; permission and plan approvals remain human-only, and rich forms and commit proposals use the desktop UI
