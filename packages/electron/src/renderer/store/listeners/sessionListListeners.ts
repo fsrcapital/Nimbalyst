@@ -126,24 +126,9 @@ export function initSessionListListeners(): () => void {
     const meta = registry.get(sessionId);
     if (meta) {
       registry.set(sessionId, {
-        ...meta,
-        ...(updates.phase !== undefined && { phase: updates.phase as string }),
-        ...(updates.tags !== undefined && { tags: updates.tags as string[] }),
-        ...(updates.title !== undefined && { title: updates.title as string }),
-        ...(updates.provider !== undefined && { provider: updates.provider as string }),
+        ...applySessionMetadataUpdates(meta, updates),
         ...((updates.externalSource === 'claude-code' || updates.externalSource === 'openai-codex') && { externalSource: updates.externalSource }),
         ...(typeof updates.externalLastActivityAt === 'number' && { externalLastActivityAt: updates.externalLastActivityAt }),
-        ...(updates.model !== undefined && { model: updates.model as string }),
-        ...(updates.sessionType !== undefined && {
-          sessionType: updates.sessionType as 'session' | 'workstream' | 'blitz' | 'voice'
-        }),
-        ...(updates.agentRole !== undefined && { agentRole: updates.agentRole as 'standard' | 'meta-agent' }),
-        ...(updates.createdBySessionId !== undefined && { createdBySessionId: updates.createdBySessionId as string | null }),
-        ...(updates.parentSessionId !== undefined && { parentSessionId: updates.parentSessionId as string | null }),
-        ...(updates.worktreeId !== undefined && { worktreeId: updates.worktreeId as string | null }),
-        ...(updates.updatedAt !== undefined && { updatedAt: updates.updatedAt as number }),
-        ...(updates.isArchived !== undefined && { isArchived: updates.isArchived as boolean }),
-        ...(updates.isPinned !== undefined && { isPinned: updates.isPinned as boolean }),
       });
       store.set(sessionRegistryAtom, registry);
     }

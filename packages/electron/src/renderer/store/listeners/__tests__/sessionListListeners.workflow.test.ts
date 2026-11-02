@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { SessionMeta } from "@nimbalyst/runtime";
-import { applySessionMetadataUpdates } from "../sessionListListeners";
+import { applySessionMetadataUpdates, initSessionListListeners } from "../sessionListListeners";
+import { store } from "../../index";
+import { sessionRegistryAtom } from "../../atoms/sessions";
 
 const baseMeta: SessionMeta = {
   id: "session-1",
@@ -20,6 +22,27 @@ const baseMeta: SessionMeta = {
 };
 
 describe("applySessionMetadataUpdates workflow fields", () => {
+  it("applies cache warming broadcasts through the registered IPC listener", () => {
+    const handlers = new Map<string, (...args: any[]) => void>();
+    const previousAPI = window.electronAPI;
+    Object.defineProperty(window, "electronAPI", { configurable: true, value: {
+      on: vi.fn((channel, handler) => { handlers.set(channel, handler); return () => handlers.delete(channel); }),
+    } });
+    store.set(sessionRegistryAtom, new Map([[baseMeta.id, baseMeta]]));
+    const dispose = initSessionListListeners();
+    try {
+      const update = handlers.get("sessions:session-updated")!;
+      update(baseMeta.id, { cacheWarmEnabled: true, cacheWarmNextAt: 5000 });
+      expect(store.get(sessionRegistryAtom).get(baseMeta.id)).toMatchObject({ cacheWarmEnabled: true, cacheWarmNextAt: 5000 });
+      update(baseMeta.id, { cacheWarmEnabled: false, cacheWarmNextAt: null });
+      expect(store.get(sessionRegistryAtom).get(baseMeta.id)).toMatchObject({ cacheWarmEnabled: false, cacheWarmNextAt: undefined });
+    } finally {
+      dispose();
+      store.set(sessionRegistryAtom, new Map());
+      Object.defineProperty(window, "electronAPI", { configurable: true, value: previousAPI });
+    }
+  });
+
   it("patches human workflow fields and derives consolidated attention", () => {
     const updated = applySessionMetadataUpdates(baseMeta, {
       myNotes: "Review the architecture decision",

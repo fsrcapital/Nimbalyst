@@ -60,6 +60,11 @@ export function SessionWorkflowPopover({
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  // Bot and paired-client changes must also reach an already-open form.
+  useEffect(() => {
+    setCacheWarmDraft(cacheWarmActive);
+  }, [cacheWarmActive]);
+
   useEffect(() => {
     if (menu.isOpen) return;
     setNotesDraft(myNotes ?? "");

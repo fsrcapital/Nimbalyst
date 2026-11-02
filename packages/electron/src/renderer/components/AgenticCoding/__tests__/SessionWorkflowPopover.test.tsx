@@ -214,4 +214,16 @@ describe("SessionWorkflowPopover", () => {
       screen.getByRole("dialog", { name: "Session workflow" })
     ).toBeTruthy();
   });
+
+  it.each([true, false])("reflects remote warming=%s while open without reverting it on save", async (enabled) => {
+    const { rerender } = render(<SessionWorkflowPopover sessionId="remote-warm" cacheWarmEnabled={!enabled} isRowHovering />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit session workflow" }));
+    fireEvent.change(screen.getByLabelText("My Notes"), { target: { value: "Unsaved note" } });
+    rerender(<SessionWorkflowPopover sessionId="remote-warm" cacheWarmEnabled={enabled} isRowHovering />);
+    expect((screen.getByLabelText("Keep warm until unchecked") as HTMLInputElement).checked).toBe(enabled);
+    expect((screen.getByLabelText("My Notes") as HTMLTextAreaElement).value).toBe("Unsaved note");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(window.electronAPI.invoke).not.toHaveBeenCalledWith("sessions:set-cache-warm", expect.anything(), expect.anything());
+  });
 });
