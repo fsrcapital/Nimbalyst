@@ -10,21 +10,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- Embedded browser tabs support website sign-in and optional Windows Credential Manager storage for staging HTTP and WordPress logins.
 - External bots can delegate Claude and Codex tasks, exchange follow-ups, read results, and control session cache warming through scoped desktop connections.
 - Claude Sonnet 5.5 is available in the Claude API, Claude Agent, and Claude Code CLI model pickers.
 - GPT-6.1 Sol is available for Codex sessions using ChatGPT accounts with reasoning levels through Ultra.
-- Sessions can keep their prompt cache warm until manually disabled from desktop or mobile PWA workflow forms, with bot changes reflected immediately in open desktop forms and standalone or nested workstream sessions.
+- Sessions can keep their prompt cache warm until manually disabled from desktop or mobile PWA workflow forms, with bot changes reflected immediately and a flame indicator on enabled desktop session rows.
 
 ### Changed
 <!-- Changes to existing functionality go here -->
+- Unattended agent commits now require explicit authorization and verified session files, while ordinary proposals retain interactive review.
 
 ### Fixed
 <!-- Bug fixes go here -->
+- AI-spawned sessions show their originating session and delegated status.
+- Commit proposals recover after a project window reopens and report success only after a commit completes.
+- Windows notifications launch the correct Nimbalyst installation instead of the generic Electron welcome screen.
 - Redirecting an interrupted Codex turn no longer races question-turn cleanup and ends the session.
 - Claude project skills selected from the slash menu now keep their `.claude` namespace and submit without leaving Enter as a newline in the terminal.
 - Windows release builds no longer require Administrator privileges or Developer Mode to normalize native package resources.
 - Stopping a Claude CLI turn now submits any drafted follow-up automatically.
-- Claude screenshot prompts now submit when Enter is pressed during attachment processing.
+- Claude screenshot prompts preserve text typed during attachment processing and reliably submit with Enter, including image-only prompts.
 - Remote sessions now preserve external worktree context when showing their Git location.
 - Claude project commands retain their namespace, and cache warming waits for active turns to finish.
 - Selecting text in a streaming agent session no longer jumps the transcript before it can be copied.

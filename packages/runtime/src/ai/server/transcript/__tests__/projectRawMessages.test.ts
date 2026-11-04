@@ -35,6 +35,23 @@ describe('projectRawMessagesToViewMessages', () => {
   });
 
   describe('Codex provider', () => {
+    it.each(['AskUserQuestion', 'PromptForUserInput'])('projects a code-mode %s prompt before the enclosing call finishes', async (toolName) => {
+      const promptId = 'exec-phone-question';
+      const input = toolName === 'AskUserQuestion'
+        ? { questions: [{ header: 'Location', question: 'Where should I work?', options: [{ label: 'Main', description: 'Current checkout' }, { label: 'Worktree', description: 'Isolated checkout' }] }] }
+        : { fields: [{ type: 'singleSelect', id: 'location', label: 'Where should I work?', options: [{ id: 'main', label: 'Main' }, { id: 'worktree', label: 'Worktree' }] }] };
+      const prompt = raw({ content: JSON.stringify({ type: 'nimbalyst_tool_use', id: promptId, name: toolName, input }) });
+      const pending = await projectRawMessagesToViewMessages([prompt], 'openai-codex');
+      expect(pending.find(m => m.toolCall)?.toolCall).toMatchObject({
+        toolName, providerToolCallId: expect.stringContaining(`nimtc|${promptId}|`), arguments: input, status: 'running',
+      });
+      const result = { answers: { location: 'main' }, cancelled: false, respondedBy: 'mobile' };
+      const answered = await projectRawMessagesToViewMessages([prompt, raw({ id: 2, content: JSON.stringify({ type: 'nimbalyst_tool_result', tool_use_id: promptId, result }) })], 'openai-codex');
+      expect(answered.filter(m => m.toolCall)).toHaveLength(1);
+      expect(answered.find(m => m.toolCall)?.toolCall?.status).toBe('completed');
+      expect(JSON.parse(answered.find(m => m.toolCall)?.toolCall?.result as string)).toEqual(result);
+    });
+
     it('projects a user prompt followed by an assistant text response', async () => {
       const messages: RawMessage[] = [
         raw({

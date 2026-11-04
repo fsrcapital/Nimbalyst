@@ -94,10 +94,11 @@ export const SessionStatusIndicator = memo<{ sessionId: string; messageCount?: n
 export const SessionExecutionLabel = memo<{ sessionId: string; showIdle?: boolean }>(({ sessionId, showIdle = true }) => {
   const isProcessing = useAtomValue(sessionProcessingAtom(sessionId));
   const activeSubagentCount = useAtomValue(sessionActiveSubagentCountAtom(sessionId));
+  const isDelegated = useAtomValue(useMemo(() => atom(get => !!get(sessionRegistryAtom).get(sessionId)?.createdBySessionId), [sessionId]));
   const label = activeSubagentCount > 0
     ? `${activeSubagentCount} Subagent${activeSubagentCount === 1 ? '' : 's'} Working`
     : isProcessing
-      ? 'Main Agent Working'
+      ? isDelegated ? 'Delegated Agent Working' : 'Main Agent Working'
       : showIdle
         ? 'Idle'
         : '';
@@ -110,6 +111,28 @@ export const SessionExecutionLabel = memo<{ sessionId: string; showIdle?: boolea
       <MaterialSymbol icon={activeSubagentCount > 0 ? 'groups' : isProcessing ? 'smart_toy' : 'pause'} size={10} />
       {label}
     </span>
+  );
+});
+
+// Delegation is provenance, independent of worktree/workstream grouping and activity.
+const SessionDelegationMarker = memo(function SessionDelegationMarker({ sessionId }: { sessionId: string }) {
+  const originTitle = useAtomValue(useMemo(() => atom(get => {
+    const registry = get(sessionRegistryAtom);
+    const originId = registry.get(sessionId)?.createdBySessionId;
+    if (!originId) return null;
+    return registry.get(originId)?.title || 'another session';
+  }), [sessionId]));
+
+  if (originTitle === null) return null;
+  return (
+    <div
+      className="session-delegation-marker mt-0.5 flex min-w-0 items-center gap-1 text-[0.625rem] text-[var(--nim-primary)]"
+      title={`Spawned by ${originTitle}. This agent reports back to its originating session. You can follow the work there; respond here if asked.`}
+    >
+      <MaterialSymbol icon="account_tree" size={11} />
+      <span className="shrink-0 font-medium">AI-Delegated</span>
+      <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[var(--nim-text-muted)]">From {originTitle}</span>
+    </div>
   );
 });
 
@@ -606,6 +629,7 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
               {phase && <SessionPhaseBadge phase={phase} />}
               <SessionExternalMarker sessionId={id} />
             </div>
+            <SessionDelegationMarker sessionId={id} />
             <div className="session-list-item-runtime mt-0.5 flex min-w-0 items-center gap-2 text-[0.625rem]">
               <SessionExecutionLabel sessionId={id} />
               <span className="session-git-location inline-flex min-w-0 items-center gap-1 text-[var(--nim-text-muted)]" title={isWorktreeSession ? 'Git Location: Worktree' : 'Git Location: Main Working Tree'}>

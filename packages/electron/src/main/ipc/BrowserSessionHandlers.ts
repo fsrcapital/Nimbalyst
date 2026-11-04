@@ -89,6 +89,15 @@ let listenersWired = false;
 export function registerBrowserSessionHandlers(): void {
   const service = BrowserSessionService.getInstance();
 
+  // User-only response path: never registered as an MCP tool or broadcast.
+  safeHandle('browser-session:respond-auth', (event, payload) => {
+    if (event.senderFrame !== event.sender.mainFrame || typeof payload?.requestId !== 'string') return false;
+    // The optional fourth argument retains the existing manual sign-in shape.
+    return payload.options === undefined
+      ? service.respondToHttpAuth(payload.requestId, event.sender.id, payload.credentials)
+      : service.respondToHttpAuth(payload.requestId, event.sender.id, payload.credentials, payload.options);
+  });
+
   if (!listenersWired) {
     service.on('state-changed', broadcastState);
     service.on('external-navigation-requested', broadcastExternalNav);

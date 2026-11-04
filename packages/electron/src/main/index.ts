@@ -35,6 +35,7 @@ import { setSafeModeSessionStateProtection } from './session/safeModeSessionStat
 import { isSafeModeArgument } from './session/startupSafeMode';
 import { getRestartSignalPath } from './utils/appPaths';
 import { planProtocolRegistration } from './utils/protocolRegistration';
+import { planWindowsNotificationIdentity, registerWindowsNotificationIdentity } from './utils/windowsNotificationIdentity';
 import {
     dispatchAppActionLink,
     type AppAction,
@@ -365,9 +366,24 @@ if (process.env.ELECTRON_RUN_AS_NODE === '1' && process.platform === 'darwin') {
   }
 }
 
-// Windows notifications require a stable AppUserModelID.
-if (process.platform === 'win32') {
-  app.setAppUserModelId('com.nimbalyst.electron');
+// Windows toast activation uses the Start Menu shortcut matching this ID.
+// A generic Electron shortcut launches electron.exe without our app argument.
+const windowsNotificationPlan = process.platform === 'win32'
+    ? planWindowsNotificationIdentity({
+        isDefaultApp: !!process.defaultApp,
+        entryPath: path.resolve(process.argv[1] || app.getAppPath()),
+        execPath: process.execPath,
+        appDataPath: process.env.APPDATA || app.getPath('appData'),
+        workingDirectory: process.cwd(),
+        customUserDataDir: process.env.NIMBALYST_USER_DATA_DIR ||
+            process.argv.find(arg => arg.startsWith('--user-data-dir='))?.slice('--user-data-dir='.length),
+    })
+    : null;
+if (windowsNotificationPlan) {
+    app.setAppUserModelId(windowsNotificationPlan.appId);
+    if (windowsNotificationPlan.toastActivatorClsid) {
+        app.setToastActivatorCLSID(windowsNotificationPlan.toastActivatorClsid);
+    }
 }
 
 // Issue #146: register the `nim-asset://` scheme as standard/secure BEFORE
@@ -1736,6 +1752,21 @@ BrowserWindow.prototype.focus = function(this: BrowserWindow) {
 app.whenReady().then(async () => {
     checkpoint('app-ready');
 
+    if (windowsNotificationPlan?.shortcut) {
+        try {
+            const registered = registerWindowsNotificationIdentity(windowsNotificationPlan, {
+                setAppUserModelId: id => app.setAppUserModelId(id),
+                setToastActivatorCLSID: id => app.setToastActivatorCLSID(id),
+                mkdir: directory => { fs.mkdirSync(directory, { recursive: true }); },
+                exists: shortcutPath => fs.existsSync(shortcutPath),
+                writeShortcutLink: (shortcutPath, operation, details) => shell.writeShortcutLink(shortcutPath, operation, details),
+            });
+            if (!registered) logger.main.warn('[Notifications] Could not register the Windows toast shortcut');
+        } catch (error) {
+            logger.main.warn('[Notifications] Could not register the Windows toast shortcut:', error);
+        }
+    }
+
     // Windows opened from here on are revealed without activating; the app is
     // foregrounded exactly once, after the last of them is on screen.
     beginStartupActivation();
@@ -2943,8 +2974,11 @@ app.whenReady().then(async () => {
     }
 
     try {
-        const configuredMcpPort = Number.parseInt(process.env.NIMBALYST_MCP_PORT ?? '3456', 10);
-        const result = await startMcpHttpServer(Number.isFinite(configuredMcpPort) ? configuredMcpPort : 3456);
+        // The remote command center reaches this gateway over Tailscale in
+        // installed builds. Keep 3457 as the shared default with dev:user2;
+        // both values remain overridable for local development.
+        const configuredMcpPort = Number.parseInt(process.env.NIMBALYST_MCP_PORT ?? '3457', 10);
+        const result = await startMcpHttpServer(Number.isFinite(configuredMcpPort) ? configuredMcpPort : 3457);
         mcpHttpServer = result.httpServer;
         logger.mcp.info('MCP SSE server started on port', result.port);
 

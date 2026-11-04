@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-09-24T17:46:00.891Z",
+  "generatedAt": "2026-11-02T22:44:19.389Z",
   "scope": {
     "workspaceRoots": [
       "packages/electron",
@@ -2559,9 +2559,9 @@
       "noticeFiles": []
     },
     {
-      "id": "@openai/codex@0.156.1",
+      "id": "@openai/codex@0.159.3",
       "name": "@openai/codex",
-      "version": "0.156.1",
+      "version": "0.159.3",
       "rawLicense": "Apache-2.0",
       "selectedLicense": "Apache-2.0",
       "reviewRequired": false,
@@ -2575,14 +2575,14 @@
       "installPaths": [
         "node_modules/@openai/codex"
       ],
-      "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.156.1.tgz",
+      "resolved": "https://registry.npmjs.org/@openai/codex/-/codex-0.159.3.tgz",
       "licenseFiles": [],
       "noticeFiles": []
     },
     {
-      "id": "@openai/codex-sdk@0.156.1",
+      "id": "@openai/codex-sdk@0.159.3",
       "name": "@openai/codex-sdk",
-      "version": "0.156.1",
+      "version": "0.159.3",
       "rawLicense": "Apache-2.0",
       "selectedLicense": "Apache-2.0",
       "reviewRequired": false,
@@ -2594,7 +2594,7 @@
       "installPaths": [
         "node_modules/@openai/codex-sdk"
       ],
-      "resolved": "https://registry.npmjs.org/@openai/codex-sdk/-/codex-sdk-0.156.1.tgz",
+      "resolved": "https://registry.npmjs.org/@openai/codex-sdk/-/codex-sdk-0.159.3.tgz",
       "licenseFiles": [
         {
           "fileName": "LICENSE",

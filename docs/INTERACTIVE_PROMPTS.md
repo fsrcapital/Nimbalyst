@@ -22,6 +22,11 @@ This document describes the current architecture, with special attention to Code
 | Git commit approval | `developer_git_commit_proposal` | `GitCommitConfirmationWidget` | `git_commit_proposal_response` |
 | Tool permission | permission flow | permission UI | `permission_response` |
 
+`developer_git_commit_proposal` uses the widget unless the agent explicitly sends
+`commitMode: "unattended"` with an authorization reason and Auto-Commit is enabled.
+The unattended path validates that every selected file was edited by the session,
+commits through the private-index Git service, and persists the request and result.
+
 ## Codex Prompt Identity
 
 Codex can expose the same prompt through more than one identifier:

@@ -33,7 +33,7 @@ const img = (filepath: string): ChatAttachment => ({
 });
 
 describe('submitClaudeCliPrompt', () => {
-  it('writes the composed PTY line, then a separate Enter', async () => {
+  it('ends an image paste with a typed boundary before Enter', async () => {
     const h = harness();
     await submitClaudeCliPrompt(
       { sessionId: 's1', workspacePath: '/w', prompt: 'do it', attachments: [img('/tmp/a.png')] },
@@ -41,8 +41,25 @@ describe('submitClaudeCliPrompt', () => {
     );
     expect(h.writes).toEqual([
       ['s1', pasted('do it /tmp/a.png')],
+      ['s1', ' '],
       ['s1', '\r'],
     ]);
+    expect(h.delays).toContain(TUI_SUBMIT_SETTLE_MS);
+  });
+
+  it('retries Enter when Claude consumes the first Enter while resolving an image', async () => {
+    const h = harness();
+    const readTurnState = vi.fn()
+      .mockResolvedValueOnce('idle')
+      .mockResolvedValueOnce('running');
+    await submitClaudeCliPrompt(
+      { sessionId: 's1', workspacePath: '/w', prompt: 'test message', attachments: [img('/tmp/a.png')] },
+      { ...h.deps, readTurnState },
+    );
+    expect(h.writes.map(([, data]) => data)).toEqual([
+      pasted('test message /tmp/a.png'), ' ', '\r', '\r',
+    ]);
+    expect(readTurnState).toHaveBeenCalledWith('s1');
   });
 
   it('logs the CLEAN typed prompt + attachments, NOT the path-augmented PTY line', async () => {
@@ -209,6 +226,7 @@ describe('submitClaudeCliPrompt', () => {
       );
       expect(h.writes).toEqual([
         ['s1', pasted('/review /tmp/a.png')],
+        ['s1', ' '],
         ['s1', '\r'],
       ]);
     });

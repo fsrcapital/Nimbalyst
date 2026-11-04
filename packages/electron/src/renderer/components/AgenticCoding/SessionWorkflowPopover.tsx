@@ -183,6 +183,18 @@ export function SessionWorkflowPopover({
 
   return (
     <>
+      {cacheWarmActive && (
+        <span
+          className="session-cache-warm-indicator inline-flex h-5 w-5 shrink-0 items-center justify-center text-[var(--nim-warning)]"
+          role="img"
+          aria-label="Keep Warm Enabled"
+          title={cacheWarmNextAt
+            ? `Keep warm enabled. Next refresh around ${new Date(cacheWarmNextAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`
+            : "Keep warm enabled"}
+        >
+          <MaterialSymbol icon="local_fire_department" size={14} />
+        </span>
+      )}
       <button
         ref={menu.refs.setReference}
         {...menu.getReferenceProps()}

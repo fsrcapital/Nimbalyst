@@ -53,6 +53,7 @@ export async function submitClaudeCliPromptProduction(
       }
     },
     delay: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+    readTurnState: (sessionId: string) => manager.getClaudeCliLiveTurnState(sessionId),
   });
 
   if (result.submitted && input.attachments?.length) {

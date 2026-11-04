@@ -1142,7 +1142,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       sessionMode: toStableAnalyticsCategory(aiMode),
     });
 
-    if (!currentDraftInput.trim()) {
+    if (!hasSendableAIInput(currentDraftInput, attachments.length)) {
       blocked('empty_draft');
       return;
     }

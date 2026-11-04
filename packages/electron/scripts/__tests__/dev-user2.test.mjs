@@ -55,12 +55,26 @@ test('creates an isolated user2 environment', () => {
 
   assert.equal(environment.PRESERVED, 'yes');
   assert.equal(environment.NIMBALYST_MCP_PORT, '3457');
+  assert.equal(environment.NIMBALYST_MCP_HOST, '0.0.0.0');
   assert.equal(environment.VITE_PORT, '5274');
   assert.equal(environment.ELECTRON_ENTRY, 'out2/main/index.js');
   assert.equal(
     environment.NIMBALYST_USER_DATA_DIR,
     path.join('C:\\Users\\test\\AppData\\Roaming', '@nimbalyst', 'electron-user2'),
   );
+});
+
+test('preserves an explicit user2 gateway bind address', () => {
+  const environment = createUser2Environment({
+    platform: 'win32',
+    environment: {
+      APPDATA: 'C:\\Users\\test\\AppData\\Roaming',
+      NIMBALYST_MCP_HOST: '100.93.30.36',
+    },
+    homeDirectory: 'C:\\Users\\test',
+  });
+
+  assert.equal(environment.NIMBALYST_MCP_HOST, '100.93.30.36');
 });
 
 test('resolves JavaScript entry points without Windows command shims', () => {

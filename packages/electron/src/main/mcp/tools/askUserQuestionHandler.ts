@@ -7,6 +7,7 @@ import { setSessionPendingPrompt } from "../../services/ai/pendingPromptPersiste
 import { resolveToolUseIdFromMcpRequest } from "./codexToolCallResolver";
 import {
   isClaudeCliSession,
+  persistInteractivePromptToolUse,
   persistInteractivePromptToolResult,
 } from "./interactivePromptTranscript";
 import { applyInteractivePromptSettleTurnState } from "./interactivePromptSettleState";
@@ -171,6 +172,18 @@ export async function handleAskUserQuestion(
       ],
       isError: true,
     };
+  }
+
+  // Code-mode MCP calls are nested inside functions.exec. Its provider event
+  // cannot supply a standalone question while the call is blocked; mobile
+  // only receives durable raw rows, not the desktop's live tool observations.
+  if (isCodex && sessionId && questionId.startsWith('exec-')) {
+    await persistInteractivePromptToolUse({
+      sessionId,
+      toolUseId: questionId,
+      toolName: 'AskUserQuestion',
+      input: { questions: normalizedQuestions },
+    });
   }
 
   // Update session status so all windows show the pending indicator

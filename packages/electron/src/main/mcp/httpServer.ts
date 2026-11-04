@@ -1517,7 +1517,11 @@ async function tryCreateServer(port: number): Promise<any> {
       }
     );
 
-    httpServer.listen(port, "127.0.0.1", (err?: Error) => {
+    // Keep the unified MCP server private by default. The isolated user2
+    // development instance opts into a network bind so the remote command
+    // center can reach its gateway over Tailscale.
+    const host = process.env.NIMBALYST_MCP_HOST ?? "0.0.0.0";
+    httpServer.listen(port, host, (err?: Error) => {
       if (err) {
         reject(err);
       }

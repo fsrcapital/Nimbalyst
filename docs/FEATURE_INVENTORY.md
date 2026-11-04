@@ -15,7 +15,7 @@ Maintain this when notable capabilities are added, significantly expanded, or re
 - **MockupLM editor** (`.mockup.html`) -- visual HTML/CSS mockup rendering with annotation layer
 - **PDF viewer** (`.pdf`)
 - **SQLite browser** (`.db`, `.sqlite`, `.sqlite3`, `.db3`) -- table browsing, SQL query runner, AI tools
-- **Browser** (`.html`, `.htm`, `.browser.json`) -- native Chromium `WebContentsView` (not an iframe, so frame-blocking sites load), URL bar / back-forward / reload, workspace-scoped `nim-preview://` local preview, source-mode toggle, and agentic control AI tools (navigate, click, type, evaluate, scroll, get_page_info, screenshot) over editor-backed or agent-owned headless sessions
+- **Browser** (`.html`, `.htm`, `.browser.json`) -- native Chromium `WebContentsView` (not an iframe, so frame-blocking sites load), URL bar / back-forward / reload, workspace-scoped `nim-preview://` local preview, source-mode toggle, and agentic control AI tools (navigate, click, type, evaluate, scroll, get_page_info, screenshot) over editor-backed or agent-owned headless sessions; visible browser tabs support HTTP Basic/Digest sign-in through a user-only dialog. On Windows, the custom fork supports opt-in Windows Credential Manager storage for `bwtstage.bluewavetrading.com`, with separate HTTP and WordPress entries and user-confirmed reuse; saved passwords are not returned to agent tools
 - **Image generation project editor** (`.imgproj`) -- multi-variant AI image generation with iterative refinement
 - **Astro editor** (`.astro`) -- schema-aware frontmatter form header
 - **Animation editor** (`.anim.json`) -- animated explainer diagrams with timeline editing, product UI frames, inline transcript playback, and HTML/GIF/MP4 export
@@ -175,7 +175,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Interactive git commit proposal widget with individual-hunk selection to commit only the intended lines of a shared file
 - Commit history view with ahead/behind tracking and links to the AI sessions that produced commits
 - Per-repository status, branches, file lists, and commit controls for multi-folder projects; Commit with AI proposes separate commits per repository
-- Auto-commit mode (toggle)
+- Auto-Commit setting enables an explicitly requested unattended agent commit of files attributed to its session; the commit request and result record the user's authorization, and ordinary proposals still open the review widget
 - Merge/rebase conflict dialogs
 - Gitignore-aware file watching
 

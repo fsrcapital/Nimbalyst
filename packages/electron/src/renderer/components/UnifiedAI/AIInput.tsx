@@ -3,7 +3,9 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { GenericTypeahead, TypeaheadOption } from '../Typeahead/GenericTypeahead';
 import { extractTriggerMatch, getSlashTypeaheadScope, insertAtTrigger, type SlashTypeaheadScope, TriggerMatch } from '../Typeahead/typeaheadUtils';
 import { buildSlashCommandOptions, fetchSlashCommandEntries, type SlashCommandEntry } from '../Typeahead/slashCommandAutocomplete';
-import { readClipboard, encodeMarkdownLinkPath, type ChatAttachment } from '@nimbalyst/runtime';
+import { readClipboard } from '@nimbalyst/runtime/utils/clipboard';
+import { encodeMarkdownLinkPath } from '@nimbalyst/runtime/utils/markdownLink';
+import type { ChatAttachment } from '@nimbalyst/runtime/ai/server/types';
 import type { TokenUsageCategory } from '@nimbalyst/runtime/ai/server/types';
 import type { EffortLevel, ThinkingMode } from '../../utils/modelUtils';
 import { AttachmentPreviewList } from '../AgenticCoding/AttachmentPreviewList';
@@ -201,6 +203,10 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
     onLaunchActionInNewSession,
   }, ref) => {
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    // Image saving is asynchronous; its completion must append to the latest
+    // controlled draft, including text typed after the paste began.
+    const latestValueRef = useRef(value);
+    latestValueRef.current = value;
     const [typeaheadMatch, setTypeaheadMatch] = useState<TriggerMatch | null>(null);
     const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
     const [selectedOption, setSelectedOption] = useState<TypeaheadOption | null>(null);
@@ -1113,7 +1119,8 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
         if (result.success && result.attachment) {
           onAttachmentAdd(result.attachment);
           const reference = `@${file.name} `;
-          onChange(value + (value ? ' ' : '') + reference);
+          const currentValue = latestValueRef.current;
+          onChange(currentValue + (currentValue ? ' ' : '') + reference);
         } else {
           console.error('[AIInput] Failed to save attachment:', result.error);
           alert(result.error || 'Failed to save attachment');

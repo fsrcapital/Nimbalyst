@@ -10,6 +10,7 @@ import { registerDialog } from '../contexts/DialogContext';
 
 // Navigation dialogs - mutually exclusive
 export const DIALOG_IDS = {
+  BROWSER_HTTP_AUTH: 'browser-http-auth',
   // Navigation group: one tabbed dialog combines Files, In Files, Sessions,
   // Prompts, and Projects. Opened with an initialTab (defaults to Files).
   UNIFIED_QUICK_OPEN: 'unified-quick-open',

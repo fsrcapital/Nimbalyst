@@ -32,6 +32,8 @@ export const SUBMIT_WRITE_GAP_MAX_MS = 1000;
 export const TUI_KEYSTROKE_GAP_MS = 5;
 /** Let Claude's autocomplete/paste state settle before sending the real Enter key. */
 export const TUI_SUBMIT_SETTLE_MS = 100;
+/** Give Claude time to resolve image input and start a turn before retrying Enter. */
+export const IMAGE_SUBMIT_RECHECK_MS = 750;
 
 /**
  * Bracketed-paste markers. A single large `pty.write` is fragmented by the OS
@@ -91,6 +93,7 @@ export interface SubmitClaudeCliPromptDeps {
     hasDocumentContext: boolean;
   }) => void;
   delay: (ms: number) => Promise<void>;
+  readTurnState?: (sessionId: string) => Promise<'running' | 'idle' | 'waiting_for_input' | null>;
 }
 
 /**
@@ -172,7 +175,24 @@ export async function submitClaudeCliPrompt(
       BRACKETED_PASTE_START + ptyText + BRACKETED_PASTE_END,
     );
     await deps.delay(submitWriteGapMs(Buffer.byteLength(ptyText, 'utf8')));
+    if (attachments.length > 0) {
+      // On Windows the TUI can consume the first Enter after an image path as
+      // part of its paste/attachment handling. A separate typed space closes
+      // that state before the actual submit, as with slash commands above.
+      deps.writeToTerminal(input.sessionId, ' ');
+      await deps.delay(TUI_SUBMIT_SETTLE_MS);
+    }
     deps.writeToTerminal(input.sessionId, SUBMIT_TERMINATOR);
+    if (attachments.length > 0 && deps.readTurnState) {
+      // Claude's image parser may consume Enter to accept the image while
+      // leaving the complete prompt in its input box. Retry only while the
+      // live CLI still reports idle, so an active turn is never interrupted.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await deps.delay(IMAGE_SUBMIT_RECHECK_MS);
+        if (await deps.readTurnState(input.sessionId) !== 'idle') break;
+        deps.writeToTerminal(input.sessionId, SUBMIT_TERMINATOR);
+      }
+    }
   }
 
   // Log the CLEAN typed prompt (+ attachment chips), NOT the path-augmented PTY

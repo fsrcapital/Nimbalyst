@@ -48,34 +48,31 @@ const extensionToolsByWorkspace = new Map<string, ExtensionToolDefinition[]>();
 export async function findWindowIdForWorkspacePath(
   workspacePath: string
 ): Promise<number | null> {
-  // First try direct lookup - this works for regular workspaces
-  let windowId = workspaceToWindowMap.get(workspacePath);
-  if (windowId !== undefined) {
-    return windowId;
-  }
+  const findLiveWindowId = (path: string): number | null => {
+    const cachedId = workspaceToWindowMap.get(path);
+    if (cachedId !== undefined) {
+      const cachedWindow = BrowserWindow.fromId(cachedId);
+      if (cachedWindow && !cachedWindow.isDestroyed()) return cachedId;
+      workspaceToWindowMap.delete(path);
+    }
+    const window = findWindowByWorkspace(path);
+    if (window && !window.isDestroyed()) {
+      workspaceToWindowMap.set(path, window.id);
+      return window.id;
+    }
+    return null;
+  };
 
-  // Try findWindowByWorkspace directly
-  let targetWindow = findWindowByWorkspace(workspacePath);
-  if (targetWindow && !targetWindow.isDestroyed()) {
-    // Cache the mapping for future lookups
-    workspaceToWindowMap.set(workspacePath, targetWindow.id);
-    return targetWindow.id;
-  }
+  // First try direct lookup - this works for regular workspaces
+  const directWindowId = findLiveWindowId(workspacePath);
+  if (directWindowId !== null) return directWindowId;
 
   // Check if this might be a worktree path
   // First check cache to avoid repeated DB lookups
   if (worktreeToProjectPathCache.has(workspacePath)) {
     const cachedProjectPath = worktreeToProjectPathCache.get(workspacePath);
     if (cachedProjectPath) {
-      windowId = workspaceToWindowMap.get(cachedProjectPath);
-      if (windowId !== undefined) {
-        return windowId;
-      }
-      targetWindow = findWindowByWorkspace(cachedProjectPath);
-      if (targetWindow && !targetWindow.isDestroyed()) {
-        workspaceToWindowMap.set(cachedProjectPath, targetWindow.id);
-        return targetWindow.id;
-      }
+      return findLiveWindowId(cachedProjectPath);
     }
     // cachedProjectPath is null means we already checked and it's not a worktree
     return null;
@@ -97,15 +94,7 @@ export async function findWindowIdForWorkspacePath(
         `[MCP Server] Resolved worktree path ${workspacePath} -> project path ${projectPath}`
       );
 
-      windowId = workspaceToWindowMap.get(projectPath);
-      if (windowId !== undefined) {
-        return windowId;
-      }
-      targetWindow = findWindowByWorkspace(projectPath);
-      if (targetWindow && !targetWindow.isDestroyed()) {
-        workspaceToWindowMap.set(projectPath, targetWindow.id);
-        return targetWindow.id;
-      }
+      return findLiveWindowId(projectPath);
     } else {
       // Not a worktree - cache the negative result
       worktreeToProjectPathCache.set(workspacePath, null);

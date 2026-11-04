@@ -1387,6 +1387,13 @@ describe('GitCommitConfirmationWidget', () => {
       expect(screen.getByTestId('git-commit-file-checkbox').dataset.checkState).toBe('partial');
     });
 
+    it('keeps a proposal pending when unattended commits are enabled but not requested', async () => {
+      await renderWithDiffs({ autoCommitEnabled: true });
+      await screen.findByTestId('git-commit-hunk-exclusion-banner');
+      expect(screen.getByTestId('git-commit-widget').getAttribute('data-state')).toBe('pending');
+      expect(screen.getByTestId('git-commit-cancel')).toBeDefined();
+    });
+
     it('sends only the selected hunk\'s ref to the host', async () => {
       const { gitCommit } = await renderWithDiffs();
       await screen.findByTestId('git-commit-hunk-exclusion-banner');
