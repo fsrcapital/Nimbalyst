@@ -14,6 +14,7 @@
 
 import type {
   ITranscriptEventStore,
+  ToolCallPayload,
   TranscriptEvent,
   TranscriptEventType,
 } from './types';
@@ -102,7 +103,8 @@ export class InMemoryTranscriptEventStore implements ITranscriptEventStore {
     for (let i = this.events.length - 1; i >= 0; i--) {
       const event = this.events[i];
       if (
-        event.providerToolCallId === providerToolCallId &&
+        (event.providerToolCallId === providerToolCallId ||
+          (event.payload as unknown as ToolCallPayload).providerToolCallAliases?.includes(providerToolCallId)) &&
         event.sessionId === sessionId
       ) {
         return event;

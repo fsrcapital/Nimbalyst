@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Codex questions appear once when desktop and mobile prompt records arrive together.
 - AI-spawned sessions show their originating session and delegated status.
 - Commit proposals recover after a project window reopens and report success only after a commit completes.
 - Windows notifications launch the correct Nimbalyst installation instead of the generic Electron welcome screen.

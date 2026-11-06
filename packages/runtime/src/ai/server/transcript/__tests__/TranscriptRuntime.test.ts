@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Tests for TranscriptRuntime -- the in-memory canonical event runtime
  * that replaces the persisted ai_transcript_events table.
@@ -144,6 +145,53 @@ describe('TranscriptRuntime', () => {
     await runtime.forceReparseSession('s1', 'openai-codex');
     const rebuilt = await runtime.getCanonicalEvents('s1', 'openai-codex');
     expect(rebuilt[0].transcriptGeneration).toBeGreaterThan(generation!);
+  });
+
+  it('keeps question aliases across batches and reparse without merging later raw-id reuse', async () => {
+    const promptId = 'exec-question';
+    const input = { questions: [{ header: 'Choice', question: 'Continue?', options: [{ label: 'Yes', description: 'Continue' }] }] };
+    const result = JSON.stringify({ answers: { 'Continue?': 'Yes' }, cancelled: false });
+    const durable: RawMessage = {
+      id: 1, sessionId: 's1', source: 'claude-code', direction: 'output', createdAt: new Date(100),
+      content: JSON.stringify({ type: 'nimbalyst_tool_use', id: promptId, name: 'AskUserQuestion', input }),
+    };
+    const providerRow = (id: number, method: string, editGroupId = `nimtc|${promptId}|101|2`): RawMessage => ({
+      ...durable, id, createdAt: new Date(100 + id), source: 'openai-codex',
+      metadata: { transport: 'app-server', editGroupId },
+      content: JSON.stringify({ method, params: { turnId: editGroupId, item: {
+        id: promptId, type: 'mcpToolCall', server: 'nimbalyst', tool: 'AskUserQuestion', arguments: input,
+        ...(method === 'item/completed' ? { status: 'completed', result } : {}),
+      } } }),
+    });
+    const messages = [durable];
+    const runtime = new TranscriptRuntime(makeRawStore(messages));
+    const original = (await runtime.getViewMessages('s1', 'openai-codex'))[0].toolCall!;
+    messages.push(providerRow(2, 'item/started'));
+    await runtime.processNewMessages('s1', 'openai-codex');
+    messages.push({
+      ...durable, id: 3, createdAt: new Date(103),
+      content: JSON.stringify({ type: 'nimbalyst_tool_result', tool_use_id: promptId, result }),
+    });
+    await runtime.processNewMessages('s1', 'openai-codex');
+    expect((await runtime.getViewMessages('s1', 'openai-codex'))[0].toolCall).toMatchObject({ status: 'completed', result });
+    // The provider finishes after the durable response, in another batch.
+    messages.push(providerRow(4, 'item/completed'));
+    await runtime.processNewMessages('s1', 'openai-codex');
+    messages.push(providerRow(5, 'item/completed'));
+    await runtime.processNewMessages('s1', 'openai-codex');
+    const answered = (await runtime.getViewMessages('s1', 'openai-codex')).filter(m => m.toolCall);
+    expect(answered.map(m => m.toolCall)).toEqual([
+      expect.objectContaining({ providerToolCallId: original.providerToolCallId, status: 'completed', result }),
+    ]);
+    messages.push(providerRow(6, 'item/started', `nimtc|${promptId}|106|6`));
+    await runtime.processNewMessages('s1', 'openai-codex');
+    const calls = (await runtime.getViewMessages('s1', 'openai-codex')).filter(m => m.toolCall).map(m => m.toolCall);
+    expect(calls).toEqual([
+      expect.objectContaining({ providerToolCallId: original.providerToolCallId, status: 'completed', result }),
+      expect.objectContaining({ providerToolCallId: `nimtc|${promptId}|106|6`, status: 'running' }),
+    ]);
+    await runtime.forceReparseSession('s1', 'openai-codex');
+    expect((await runtime.getViewMessages('s1', 'openai-codex')).filter(m => m.toolCall).map(m => m.toolCall)).toEqual(calls);
   });
 
   it('MRU eviction discards the least recently used session when the cap is reached', async () => {

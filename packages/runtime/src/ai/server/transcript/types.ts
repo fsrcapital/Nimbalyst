@@ -107,6 +107,8 @@ export interface SystemMessagePayload {
 
 export interface ToolCallPayload {
   toolName: string;
+  /** Other synthetic IDs observed for the same in-flight Codex prompt. */
+  providerToolCallAliases?: string[];
   toolDisplayName: string;
   status: 'running' | 'completed' | 'error';
   description: string | null;
@@ -291,6 +293,7 @@ export interface ITranscriptEventStore {
     options?: { eventTypes?: TranscriptEventType[]; limit?: number; offset?: number; createdAfter?: Date; createdBefore?: Date },
   ): Promise<TranscriptEvent[]>;
   getNextSequence(sessionId: string): Promise<number>;
+  /** Find by canonical ID or a recorded providerToolCallAliases entry. */
   findByProviderToolCallId(
     providerToolCallId: string,
     sessionId: string,
