@@ -2,6 +2,7 @@ import { handleConsumeSessionInbox } from './tools/consumeSessionInbox';
 import { createBotGatewayHttpHandler } from './botGatewayHttp';
 import { isBotGatewayPath } from './botGateway';
 import { getBotAccess } from '../services/botAccessStore';
+import { getSessionWebhooks, startSessionWebhooks, stopSessionWebhooks } from '../services/sessionWebhookStore';
 import type { RemoteGatewayDependencies } from './remoteGateway';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
@@ -326,13 +327,19 @@ const remoteGatewayDependencies: RemoteGatewayDependencies = {
 const routeRemoteGatewayRequest = createRemoteGatewayRouter(remoteGatewayDependencies);
 const handleBotGatewayHttp = createBotGatewayHttpHandler(getBotAccess, (bot) => ({
   ...remoteGatewayDependencies,
-  createSession: (workspacePath, input) => MetaAgentService.getInstance().createRemoteSession(workspacePath, input, {
+  createSession: (workspacePath, input, onCreated) => MetaAgentService.getInstance().createRemoteSession(workspacePath, input, {
     actor: 'agent', origin: 'automation', originConversationId: `bot:${bot.id}`,
-  }),
+  }, onCreated),
+  getSessionResult: async (workspacePath, sessionId) => {
+    const live = await MetaAgentService.getInstance().getBotSessionResult(workspacePath, sessionId);
+    const snapshot = getSessionWebhooks().snapshot(sessionId);
+    return { ...live, status: live.state, lastResponse: live.latestResponse, resultRevision: snapshot?.resultRevision ?? 0, requestId: snapshot?.requestId ?? null,
+      eventResult: snapshot };
+  },
   sendPrompt: async (workspacePath, sessionId, prompt) => parseToolJson(
     await dispatchMetaAgentTool('send_prompt', `bot:${bot.id}`, workspacePath, { sessionId, prompt }),
   ),
-}));
+}), getSessionWebhooks);
 
 // Store the HTTP server instance
 let httpServerInstance: any = null;
@@ -429,6 +436,7 @@ export async function cleanupMcpServer() {
 }
 
 export async function shutdownHttpServer(): Promise<void> {
+  stopSessionWebhooks();
   if (!httpServerInstance) {
     return;
   }
@@ -522,6 +530,11 @@ export async function startMcpHttpServer(
   }
 
   httpServerInstance = httpServer;
+  startSessionWebhooks(async (workspacePath, sessionId, type) => {
+    const result = await MetaAgentService.getInstance().getBotSessionResult(workspacePath, sessionId);
+    if (type !== 'needs_input' && ((type !== 'cancelled' && result.hasQueuedWork && result.state !== 'waiting_for_input') || result.state === 'running')) return null;
+    return result;
+  });
   return { httpServer, port };
 }
 

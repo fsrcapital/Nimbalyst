@@ -101,7 +101,49 @@ POST `/sessions/SESSION_ID/events` with `workspacePath` and an optional `revisio
 }
 ```
 
-An unchanged response contains only `changed: false` and `revision`. This endpoint polls the latest persisted conversation state; it is not an event replay log and does not guarantee delivery of every intermediate streaming update. Transcripts use the PWA's bounded message projection and report `truncated` when necessary. Results include the agent's recent response and status. The connection is not held open and there are no webhooks.
+An unchanged response contains only `changed: false` and `revision`. This endpoint polls the latest persisted conversation state; it is not an event replay log and does not guarantee delivery of every intermediate streaming update. Transcripts use the PWA's bounded message projection and report `truncated` when necessary. Results include the agent's recent response and status. The connection is not held open. For event-triggered routines, use session webhooks below instead of scheduled AI polling.
+
+## Session Webhooks
+
+Register a webhook with `/sessions/create` by adding `webhook: { url, authentication: { header, value } }`. Supply these values from the routine's private configuration, never from a prompt, source file, or chat message. The URL must use HTTPS without embedded credentials or a fragment. Authentication accepts `Authorization` (supply the complete value, including a scheme if required) or an `X-` header. [Grok Bot's official routine documentation](https://docs.x.ai/grok-bot/skills-routines-and-automations#webhooks) specifies `Authorization: Bearer <key>`: set the header name to `Authorization` and supply the full value from the routine's protected configuration. This is Grok **Bot** routine authentication; Grok.com automation signing is a separate protocol. Nimbalyst stores the receiver configuration encrypted using OS secure storage and rejects registration when secure storage is unavailable. A 200 from Grok Bot means it accepted and started the routine, not that the routine finished.
+
+Only `completed`, `failed`, `needs_input`, and `cancelled` lifecycle events are sent. Generic idle transitions, compaction, messages, and streaming updates do not emit webhooks. Completion follows queued-work settlement and result persistence. A `needs_input` event indicates persisted waiting state; it does not grant the bot permission to approve tools or plans. Explicit cancellation emits `cancelled`; errors emit `failed` even if the desktop subsequently returns the session to idle.
+
+The POST body contains only this envelope:
+
+```json
+{
+  "eventId": "unique-event-id",
+  "sessionId": "session-id",
+  "requestId": "your-task-request-id",
+  "type": "completed",
+  "timestamp": "2026-11-07T12:00:00.000Z",
+  "resultRevision": 1
+}
+```
+
+There are no receiver secrets, prompts, response text, file contents, or transcripts in the envelope. `resultRevision` increases for each saved result snapshot. Follow-ups use their own request IDs; for webhook sessions, wait for the previous request's terminal result before submitting a follow-up. Answering a pending question continues the same request.
+
+Nimbalyst saves the result snapshot and event before attempting delivery. Any 2xx response acknowledges delivery; timeouts, network errors, redirects, and non-2xx responses retry with exponential backoff (starting at two seconds, capped at one hour). Each attempt times out after 15 seconds. Pending deliveries survive desktop restarts and resume while Nimbalyst is awake and running. Delivery is at least once: deduplicate by `eventId` before waking a routine, since a lost acknowledgement can cause replay. Revoking the bot connection disables its pending deliveries. Redirects are never followed and receiver response bodies are never exposed in diagnostics.
+
+The routine should authenticate the notification, deduplicate its `eventId`, fetch the result **once**, and report it. No scheduled AI polling is needed:
+
+```js
+// Values come from the routine's protected configuration.
+const task = await nim.start(workspacePath, {
+  requestId, provider, model, prompt,
+  webhook: { url: receiverUrl, authentication: receiverAuthentication }
+});
+// Later, inside the receiver's authenticated and deduplicated event handler:
+const result = await nim.result(workspacePath, event.sessionId);
+// Report result.latestResponse, changedFiles, tests, reviews, errors, and state.
+```
+
+GET `/sessions/:id/result?workspacePath=...` is read-only and uses the normal bot bearer credential and ownership checks. It returns `latestResponse` (up to 50,000 characters from the newest 2,000 message rows, with `responseTruncated`), deduplicated `changedFiles`, `tests`, `reviews`, `errors`, actual persisted `state`, and queued-work indicators. It does not return input prompts or transcript rows. `tests` and `reviews` expose explicitly recorded session metadata (`testResults` / `reviewResults`); otherwise they contain `{ status: "not_recorded", results: [] }`. Narrative test/review reports remain in `latestResponse`; successful completion never implies tests or review passed.
+
+`eventResult` is the most recently saved event snapshot, with its `requestId` and `resultRevision`; it is available before delivery. Top-level response/state fields are live and can reflect later work. The endpoint returns the **latest** snapshot, so delayed older events may refer to an earlier revision. Results before the first snapshot have revision zero. The existing POST result route is also read-only and returns the same projection, with `status` / `lastResponse` compatibility aliases.
+
+GET `/sessions/:id/webhook?workspacePath=...` returns registration state, capture errors, event IDs, attempts, pending/delivered/disabled status, next attempt times, and sanitized HTTP/network errors. It never returns the destination or authentication value. POST `/sessions/:id/webhook-test` with `workspacePath` queues a diagnostic event with `type: "test"` and returns 202; this does not change the session or increment its result revision. Receivers should acknowledge test events without fetching or reporting session work. `nim.webhookStatus()` and `nim.testWebhook()` expose these routes. Settings → Web App → Bot Connections also provides **Test Delivery**, **Refresh Delivery Status**, and sanitized delivery errors for registered sessions.
 
 For a pending `ask_user_question_request`, send the exact `promptId` and an answer map. The keys are the question strings from `pendingPrompt.questions`, and the values are answer strings (join multiple selections with a comma and space):
 
@@ -134,10 +176,13 @@ All routes are relative to `/bot/v1`. Send `Authorization: Bearer BOT_TOKEN` on 
 | GET | `/health` | Authenticated health and bot identity |
 | GET | `/workspaces` | Projects granted to this connection |
 | POST | `/session-options` | `workspacePath`; available Claude/Codex models |
-| POST | `/sessions/create` | `workspacePath`, `requestId`, `provider`, `model`, `prompt`; optional `title`, `useWorktree` |
+| POST | `/sessions/create` | `workspacePath`, `requestId`, `provider`, `model`, `prompt`; optional `title`, `useWorktree`, `webhook` |
 | POST | `/sessions/list` | `workspacePath`; this bot's session IDs |
 | POST | `/sessions/:id/events` | `workspacePath`, optional `revision`; conversation snapshot |
 | POST | `/sessions/:id/result` | `workspacePath`; current result/status |
+| GET | `/sessions/:id/result` | `workspacePath` query parameter; read-only latest result and event snapshot |
+| GET | `/sessions/:id/webhook` | `workspacePath` query parameter; sanitized delivery status/errors |
+| POST | `/sessions/:id/webhook-test` | `workspacePath`; enqueue a diagnostic test delivery |
 | POST | `/sessions/:id/transcript` | `workspacePath`; bounded transcript and supported pending prompt |
 | POST | `/sessions/:id/prompts` | `workspacePath`, `requestId`, `prompt`; enqueue a follow-up |
 | POST | `/sessions/:id/cancel` | `workspacePath`; cancel current work |

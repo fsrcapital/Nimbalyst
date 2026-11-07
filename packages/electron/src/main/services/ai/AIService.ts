@@ -1,6 +1,7 @@
 import { reservePromptAnswer } from './PromptAnswerReservation';
 import { warnIfUnpublished } from '@nimbalyst/runtime/sync/pushOutcome';
 import { sessionInbox } from './sessionInboxService';
+import { signalSessionWebhook } from '../sessionWebhookSignals';
 import { codexQuestionTurns } from './codexQuestionTurns';
 import { resolveProviderApiKey } from './resolveProviderApiKey';
 import { SAVED_CREDENTIAL, withoutProviderConfigCredentials } from '../../../shared/providerCredentials';
@@ -369,6 +370,7 @@ export class AIService {
     try {
       const stateManager = getSessionStateManager();
       if (!shouldForceIdleOnCancel(stateManager.getSessionState(sessionId))) return;
+      signalSessionWebhook(sessionId, 'cancelled');
       await stateManager.interruptSession(sessionId);
     } catch (error) {
       logger.main.error(`[AIService] Failed to clear session state on cancel for ${sessionId}:`, error);
@@ -1011,6 +1013,7 @@ export class AIService {
         settledChildErrored = stateManager.getSessionState(settledSessionId)?.status === 'error';
         logger.main.info(`[AIService] ${settledSource}: chain settled for session ${settledSessionId}, ending session`);
         await stateManager.endSession(settledSessionId);
+        signalSessionWebhook(settledSessionId, settledChildErrored ? 'failed' : 'completed');
         this.hooklessWatcher.scheduleStop(settledSessionId, 500);
       },
       onPromptClaimed: ({ sessionId: claimedSessionId, promptId }) => {
@@ -1134,6 +1137,8 @@ export class AIService {
       return { success: false, error: 'Session not found' };
     }
 
+    if (shouldForceIdleOnCancel(getSessionStateManager().getSessionState(sessionId))) signalSessionWebhook(sessionId, 'cancelled');
+
     if (session.provider === 'claude-code-cli') {
       const terminalManager = getTerminalSessionManager();
       if (!terminalManager.isTerminalActive(sessionId)) {
@@ -1176,6 +1181,7 @@ export class AIService {
         logger.main.error('[AIService] cancelRequest: sweepExecutingForSession failed:', sweepErr);
       }
 
+      signalSessionWebhook(sessionId, 'cancelled');
       await provider.interruptCurrentTurn();
       this.analytics.sendEvent('cancel_ai_request', { provider: providerType });
       await this.forceSessionIdleOnCancel(sessionId);
@@ -1183,6 +1189,7 @@ export class AIService {
     }
 
     console.warn(`[AIService] Cancel: no active provider for session ${sessionId} - clearing stale running state`);
+    signalSessionWebhook(sessionId, 'cancelled');
     await this.forceSessionIdleOnCancel(sessionId);
     return { success: true };
   }

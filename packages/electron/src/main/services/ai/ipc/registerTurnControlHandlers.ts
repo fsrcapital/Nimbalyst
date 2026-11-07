@@ -1,4 +1,5 @@
 import { sessionInbox } from '../sessionInboxService';
+import { signalSessionWebhook } from '../../sessionWebhookSignals';
 import { safeHandle } from '../../../utils/ipcRegistry';
 import { logger } from '../../../utils/logger';
 import { getTerminalSessionManager } from '../../TerminalSessionManager';
@@ -97,6 +98,7 @@ export function registerTurnControlHandlers(ctx: AIServiceContext): void {
         logger.main.error('[AIService] cancelRequest: sweepExecutingForSession failed:', sweepErr);
       }
 
+      signalSessionWebhook(sessionId, 'cancelled');
       provider.abort();
       // console.log(`[AIService] Cancelled request for session ${sessionId}`);
       ctx.analytics.sendEvent('cancel_ai_request', {provider: providerType})

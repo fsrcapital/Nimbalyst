@@ -280,6 +280,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - External bots can delegate tasks to desktop-backed Claude or Codex over the private HTTPS gateway, exchange follow-ups, poll conversation/results after reconnecting, and answer pending AskUserQuestion prompts
 - Create and revoke dedicated bot credentials in Settings → Web App; each connection has its own project allowlist and can access only the sessions it creates, with isolated Git worktrees by default
 - Task and follow-up request IDs prevent duplicate execution on retries; permission and plan approvals remain human-only, and rich forms and commit proposals use the desktop UI
+- Opt-in session webhooks notify receivers of completed, failed, needs-input and cancelled work, with encrypted receiver configuration, persistent retries, event IDs for deduplication, and a read-only latest-result endpoint; Settings exposes test delivery and sanitized status/errors
 - Requires an awake, running desktop and a reachable gateway (such as the existing Tailscale HTTPS setup); includes a dependency-free workstation client and [integration guide](BOT_CONNECTIONS.md)
 
 ## Mobile (Android)

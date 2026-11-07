@@ -344,6 +344,7 @@ export class MetaAgentService {
     workspaceId: string,
     input: RemoteSessionCreationInput,
     provenance: PromptProvenance = { actor: 'human', origin: 'mobile' },
+    onCreated?: (sessionId: string) => void,
   ): Promise<{
     sessionId: string;
     title: string;
@@ -391,6 +392,8 @@ export class MetaAgentService {
       hasBeenNamed: !!input.title?.trim(),
     } as any);
 
+    // Persist ownership and webhook registration before any task can execute.
+    onCreated?.(sessionId);
     await this.aiService.queuePromptForSession(sessionId, resolved.prompt, undefined, {
       promptProvenance: provenance,
     });
@@ -1031,6 +1034,48 @@ export class MetaAgentService {
       options.includeFullResponse ?? true
     );
     return JSON.stringify(data, null, 2);
+  }
+
+  /** A read-only projection for machine clients. No input text or transcript rows.
+   * Read the tail: the older meta-agent projection is intentionally capped at the
+   * first 500 rows, which can return a stale response in a long-lived bot session. */
+  public async getBotSessionResult(workspaceId: string, sessionId: string) {
+    const session = await AISessionsRepository.get(sessionId);
+    if (!session || !sameWorkspaceIdentity(session.workspacePath, workspaceId)) throw new Error('Session not found.');
+    const [status, messages, files, queue, pendingPrompt, activeQueue] = await Promise.all([
+      this.getSessionStatusRow(sessionId, resolveStoredWorkspaceId(session.workspacePath, workspaceId)),
+      AgentMessagesRepository.listTail(sessionId, 2000),
+      SessionFilesRepository.getFilesBySession(sessionId, 'edited'),
+      databaseWorker.query<{ status: string; error_message: string | null }>(
+        `SELECT status, error_message FROM queued_prompts WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1`, [sessionId]),
+      this.getPendingInteractivePrompt(sessionId),
+      databaseWorker.query<{ id: string }>(
+        `SELECT id FROM queued_prompts WHERE session_id = $1 AND status IN ('pending', 'executing') LIMIT 1`, [sessionId]),
+    ]);
+    if (!status || typeof status.status !== 'string') throw new Error('Session state is not available yet.');
+    let lastInput = -1;
+    for (let i = messages.length - 1; i >= 0; i--) if (messages[i].direction === 'input') { lastInput = i; break; }
+    const turn = messages.slice(lastInput + 1);
+    const text = turn.filter((m) => m.direction === 'output').map((m) => extractMessageText(m.content, m.metadata)).filter(Boolean).join('\n\n');
+    const errors = turn.flatMap((m) => {
+      try { const value = JSON.parse(m.content); return typeof value.error === 'string' ? [value.error] : []; } catch { return []; }
+    });
+    if (queue.rows[0]?.status === 'failed' && queue.rows[0].error_message) errors.push(queue.rows[0].error_message);
+    const metadata = session.metadata as Record<string, unknown> | undefined;
+    return {
+      sessionId, state: status.status as string,
+      latestResponse: text ? text.slice(0, 50_000) : null,
+      responseTruncated: text.length > 50_000 || (messages.length === 2000 && lastInput < 0),
+      changedFiles: [...new Set(files.map((file) => this.stripWorkspacePath(file.filePath, session.worktreePath || workspaceId)))],
+      // Preserve explicitly recorded evidence; never infer a passing test/review
+      // from a successful agent turn. Narrative evidence remains in latestResponse.
+      tests: metadata?.testResults ?? { status: 'not_recorded', results: [] },
+      reviews: metadata?.reviewResults ?? { status: 'not_recorded', results: [] },
+      errors: [...new Set(errors)],
+      queueOutcome: queue.rows[0]?.status ?? null,
+      hasQueuedWork: activeQueue.rows.length > 0,
+      pendingPrompt,
+    };
   }
 
   private async listQueuedPromptsJson(

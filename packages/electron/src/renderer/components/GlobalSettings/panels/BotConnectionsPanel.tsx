@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import type { BotConnection, CreatedBotConnection } from '../../../../shared/botAccess';
+import type { BotConnection, CreatedBotConnection, BotWebhookSummary } from '../../../../shared/botAccess';
 
 interface Project { path: string; name: string }
 
 export function BotConnectionsPanel({ projects }: { projects: Project[] }) {
-  const [connections, setConnections] = useState<BotConnection[]>([]);
+  const [connections, setConnections] = useState<Array<BotConnection & { webhooks?: BotWebhookSummary[] }>>([]);
   const [name, setName] = useState('Grokbot');
   const [selected, setSelected] = useState<string[]>([]);
   const [created, setCreated] = useState<CreatedBotConnection | null>(null);
@@ -38,6 +38,14 @@ export function BotConnectionsPanel({ projects }: { projects: Project[] }) {
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
+  const testWebhook = async (botId: string, webhook: BotWebhookSummary) => {
+    setBusy(true); setError(null);
+    try {
+      await window.electronAPI.invoke('bot-access:test-webhook', { botId, workspacePath: webhook.workspacePath, sessionId: webhook.sessionId });
+      await reload();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
 
   return (
     <section className="bot-connections-panel provider-panel-section mb-4 border-b border-nim py-4">
@@ -53,17 +61,27 @@ export function BotConnectionsPanel({ projects }: { projects: Project[] }) {
         {' '}Keep Nimbalyst running and the computer awake for bot work.
       </p>
       {connections.length > 0 && (
+        <div className="bot-connection-status">
+        <button type="button" disabled={busy} onClick={() => void reload().catch((e) => setError(String(e)))} className="rounded border border-nim px-2 py-1 text-[12px] text-nim">Refresh Delivery Status</button>
         <ul className="bot-connection-list my-3 list-none p-0">
           {connections.map((connection) => (
             <li key={connection.id} className="bot-connection-row flex items-center justify-between gap-3 border-b border-nim py-2">
               <div className="min-w-0">
                 <span className="text-[13px] font-medium text-nim">{connection.name}</span>
                 <p className="m-0 break-all text-[11px] text-nim-muted">{connection.workspacePaths.join(', ')}</p>
+                {(connection.webhooks ?? []).map((webhook) => (
+                  <div key={webhook.sessionId} className="bot-webhook-status my-2 border-t border-nim pt-2 text-[12px] text-nim-muted">
+                    <p className="m-0">Session {webhook.sessionId.slice(0, 8)}: {webhook.status}; {webhook.pendingDeliveries} pending; {webhook.attempts} attempts; revision {webhook.resultRevision}{webhook.capturePending ? '; saving result' : ''}</p>
+                    {webhook.error && <p className="bot-webhook-error m-0 select-text text-nim-error">{webhook.error}</p>}
+                    <button type="button" disabled={busy} onClick={() => void testWebhook(connection.id, webhook)} className="mt-1 rounded border border-nim px-2 py-1 text-nim">Test Delivery</button>
+                  </div>
+                ))}
               </div>
               <button type="button" disabled={busy} onClick={() => void revoke(connection.id)} className="rounded border border-nim px-2 py-1 text-[12px] text-nim-error disabled:opacity-50" aria-label={`Revoke ${connection.name}`}>Revoke</button>
             </li>
           ))}
         </ul>
+        </div>
       )}
       {created ? (
         <div className="bot-connection-credential rounded border border-nim bg-nim-secondary p-3">

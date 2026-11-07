@@ -27,6 +27,13 @@ test('client exchanges requests over HTTP and retains status errors', async () =
     assert.deepEqual(requests[2].body, { workspacePath: '/project', prompt: 'Continue', requestId: 'follow-1' });
     assert.equal(requests[3].body.revision, 'revision-1');
     assert.equal(requests[4].body.promptType, 'ask_user_question_request');
+    await client.result('/project with spaces', 'session-1');
+    await client.webhookStatus('/project', 'session-1');
+    await client.testWebhook('/project', 'session-1');
+    assert.equal(requests[5].method, 'GET');
+    assert.equal(new URL(requests[5].url, 'http://localhost').searchParams.get('workspacePath'), '/project with spaces');
+    assert.match(requests[6].url, /\/webhook\?workspacePath=/);
+    assert.deepEqual(requests[7].body, { workspacePath: '/project' });
     await assert.rejects(client.cancel('/project', 'session-1'), { message: 'Access denied', status: 403 });
     await assert.rejects(client.request('/redirect'));
     assert.equal(requests.some((req) => req.url === '/unexpected'), false);

@@ -1,4 +1,6 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
+import path from 'path';
 
 // FIX A regression guard: get_session_result (via buildSessionResultData) must
 // hand the meta-agent the child's FULL final response, not a 500-char stub. The
@@ -14,7 +16,7 @@ vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({
   AISessionsRepository: { create: vi.fn(), updateMetadata: vi.fn(), get: vi.fn() },
 }));
 vi.mock('@nimbalyst/runtime/storage/repositories/AgentMessagesRepository', () => ({
-  AgentMessagesRepository: { list: vi.fn() },
+  AgentMessagesRepository: { list: vi.fn(), listTail: vi.fn() },
 }));
 vi.mock('@nimbalyst/runtime/storage/repositories/SessionFilesRepository', () => ({
   SessionFilesRepository: { getFilesBySession: vi.fn().mockResolvedValue([]) },
@@ -68,6 +70,8 @@ vi.mock('../ai/claudeCliLauncherSingleton', () => ({
 }));
 
 import { AgentMessagesRepository } from '@nimbalyst/runtime/storage/repositories/AgentMessagesRepository';
+import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
+import { database } from '../../database/PGLiteDatabaseWorker';
 import { SessionFilesRepository } from '@nimbalyst/runtime/storage/repositories/SessionFilesRepository';
 import { MetaAgentService } from '../MetaAgentService';
 
@@ -81,6 +85,25 @@ const PREFETCHED = {
   updatedAt: 2,
   worktreeId: null,
 };
+
+describe('bot session result projection', () => {
+  it('reads the newest turn without exposing inputs, deduplicates files, and reports missing evidence honestly', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue({ id: 'bot-session', workspacePath: '/ws' } as any);
+    vi.mocked(database.query).mockImplementation(async (sql: string) => ({ rows: sql.includes('FROM ai_sessions') ? [{ status: 'idle' }] : sql.includes('ORDER BY created_at DESC LIMIT 1') ? [{ status: 'completed' }] : [] }) as any);
+    vi.mocked(AgentMessagesRepository.listTail).mockResolvedValue([
+      { direction: 'output', content: 'Old response' },
+      { direction: 'input', content: 'Private prompt' },
+      { direction: 'output', content: 'Latest response' },
+    ] as any);
+    vi.mocked(SessionFilesRepository.getFilesBySession).mockResolvedValue([{ filePath: '/ws/a.ts' }, { filePath: '/ws/a.ts' }] as any);
+    const result = await MetaAgentService.getInstance().getBotSessionResult('/ws', 'bot-session');
+    expect(result).toMatchObject({ latestResponse: 'Latest response', changedFiles: ['a.ts'], tests: { status: 'not_recorded' }, reviews: { status: 'not_recorded' }, hasQueuedWork: false });
+    expect(JSON.stringify(result)).not.toMatch(/Private prompt|Old response/);
+    vi.mocked(AgentMessagesRepository.listTail).mockResolvedValue([{ direction: 'output', content: 'Old' }, { direction: 'input', content: 'New task' }] as any);
+    expect((await MetaAgentService.getInstance().getBotSessionResult('/ws', 'bot-session')).latestResponse).toBeNull();
+    await expect(MetaAgentService.getInstance().getBotSessionResult('/other', 'bot-session')).rejects.toThrow('Session not found');
+  });
+});
 
 describe('MetaAgentService buildSessionResultData full child response (FIX A)', () => {
   it('returns the full final response in fullResponse while lastResponse stays a 500-char preview', async () => {
@@ -157,7 +180,7 @@ describe('MetaAgentService buildSessionResultData editedFiles dedupe (#1244)', (
     const service = MetaAgentService.getInstance();
     const data = await (service as any).buildSessionResultData('child-4', '/ws', PREFETCHED);
 
-    expect(data.editedFiles).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(data.editedFiles).toEqual([path.join('src', 'a.ts'), path.join('src', 'b.ts')]);
   });
 
   it('collapses distinct absolute paths that resolve to the same workspace-relative path', async () => {
@@ -171,6 +194,6 @@ describe('MetaAgentService buildSessionResultData editedFiles dedupe (#1244)', (
     const service = MetaAgentService.getInstance();
     const data = await (service as any).buildSessionResultData('child-5', '/ws', PREFETCHED);
 
-    expect(data.editedFiles).toEqual(['src/a.ts']);
+    expect(data.editedFiles).toEqual([path.join('src', 'a.ts')]);
   });
 });
