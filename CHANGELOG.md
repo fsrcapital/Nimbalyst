@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- The desktop session list can hide AI-delegated sessions.
 - Codex supports GPT-6.2 Sol and Astra, defaults to Sol, and discovers newly supported models automatically.
 - Embedded browser tabs support website sign-in and optional Windows Credential Manager storage for staging HTTP and WordPress logins.
 - External bots can delegate Claude and Codex tasks, receive session webhooks with delivery diagnostics, fetch results, exchange follow-ups, and control session cache warming through scoped desktop connections.
@@ -23,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Codex session results keep the final reply when an automatic naming reminder runs afterward.
 - Windows credential refresh succeeds on filesystems that cannot flush directory handles.
 - Git snapshots find files in nested folders on Windows.
 - Attached folders compare consistently with or without a trailing separator.

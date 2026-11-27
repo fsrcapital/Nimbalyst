@@ -1,6 +1,13 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
 import path from 'path';
+import { createServer, type Server } from 'http';
+import type { AddressInfo } from 'net';
+import { BotAccess, type BotAccessState } from '../BotAccess';
+import { SessionWebhooks, type SessionWebhookState } from '../SessionWebhooks';
+import { postSessionWebhook } from '../sessionWebhookDelivery';
+import { createBotGatewayHttpHandler } from '../../mcp/botGatewayHttp';
+import type { RemoteGatewayDependencies } from '../../mcp/remoteGateway';
 
 // FIX A regression guard: get_session_result (via buildSessionResultData) must
 // hand the meta-agent the child's FULL final response, not a 500-char stub. The
@@ -61,10 +68,6 @@ vi.mock('../../mcp/metaAgentServer', () => ({
   setMetaAgentToolFns: vi.fn(),
 }));
 vi.mock('../metaAgentNotificationSignature', () => ({ computeNotificationSignature: vi.fn() }));
-vi.mock('../metaAgentMessageText', () => ({
-  extractMessageText: (content: unknown) => (typeof content === 'string' ? content : ''),
-  extractUserPrompts: () => ['original task'],
-}));
 vi.mock('../ai/claudeCliLauncherSingleton', () => ({
   ClaudeCliLauncherConfig: { setMetaAgentServerPort: vi.fn() },
 }));
@@ -87,6 +90,119 @@ const PREFETCHED = {
 };
 
 describe('bot session result projection', () => {
+  it('waits for persisted Codex rows and serves GET and POST immediately inside completion delivery', async () => {
+    const reply = 'Nimbalyst webhook smoke test passed.';
+    const reminder = { promptType: 'system_reminder', reminderKind: 'session_naming' };
+    vi.mocked(AISessionsRepository.get).mockResolvedValue({ id: 'bot-session', workspacePath: '/ws' } as any);
+    vi.mocked(database.query).mockImplementation(async (sql: string) => ({ rows: sql.includes('FROM ai_sessions') ? [{ status: 'idle' }] : sql.includes('ORDER BY created_at DESC LIMIT 1') ? [{ status: 'completed' }] : [] }) as any);
+    vi.mocked(SessionFilesRepository.getFilesBySession).mockResolvedValue([]);
+    let persist!: (value: any) => void;
+    const persisted = new Promise<any>((resolve) => { persist = resolve; });
+    vi.mocked(AgentMessagesRepository.listTail).mockImplementation(() => persisted);
+    let botState: BotAccessState | undefined;
+    const access = new BotAccess({ read: () => botState, write: (value) => { botState = structuredClone(value); } });
+    const bot = access.create('Receiver', ['/ws']);
+    const foreign = access.create('Other', ['/ws']);
+    access.grantSession(bot.id, '/ws', 'bot-session');
+    let saved: SessionWebhookState | undefined;
+    const results: any[] = [];
+    const servers: Server[] = [];
+    const listen = async (server: Server) => {
+      servers.push(server);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    };
+    try {
+      let gatewayUrl = '';
+      const receiver = createServer(async (req, res) => {
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const event = JSON.parse(Buffer.concat(chunks).toString());
+          expect(req.headers.authorization).toBe('Bearer receiver-secret');
+          expect(event).toMatchObject({ type: 'completed', requestId: 'request-1', resultRevision: 1 });
+          expect(JSON.stringify(event)).not.toMatch(/receiver-secret|smoke test passed/);
+          expect(saved?.registrations[0].result?.latestResponse).toBe(reply);
+          for (const method of ['GET', 'POST']) {
+            const response = await fetch(`${gatewayUrl}/bot/v1/sessions/bot-session/result${method === 'GET' ? '?workspacePath=%2Fws' : ''}`, {
+              method, headers: { Authorization: `Bearer ${bot.token}`, 'Content-Type': 'application/json' },
+              ...(method === 'POST' ? { body: JSON.stringify({ workspacePath: '/ws' }) } : {}),
+            });
+            expect(response.status).toBe(200);
+            const result = await response.json();
+            expect(result).toMatchObject({ latestResponse: reply, resultRevision: 1, requestId: 'request-1', eventResult: { latestResponse: reply, resultRevision: 1 } });
+            expect(JSON.stringify(result)).not.toMatch(/SYSTEM_REMINDER|Session metadata updated/);
+            results.push(result);
+          }
+          res.writeHead(204); res.end();
+        } catch (error) { results.push(error); res.writeHead(500); res.end(); }
+      });
+      const receiverUrl = await listen(receiver);
+      const send = vi.fn((config, event) => postSessionWebhook({ ...config, url: receiverUrl }, event));
+      const service = MetaAgentService.getInstance();
+      const hooks = new SessionWebhooks({
+        read: () => saved, write: (value) => { saved = structuredClone(value); }, seal: (v) => v, open: (v) => v,
+        authorized: (botId, workspace, id) => access.ownsSession(botId, workspace, id),
+        readResult: (workspace, id) => service.getBotSessionResult(workspace, id), send,
+      });
+      hooks.register(bot.id, '/ws', 'bot-session', 'request-1', { url: 'https://receiver.example', authentication: { header: 'Authorization', value: 'Bearer receiver-secret' } });
+      const handler = createBotGatewayHttpHandler(() => access, () => ({
+        getSessionResult: async (workspace: string, id: string) => {
+          const live = await service.getBotSessionResult(workspace, id);
+          const snapshot = hooks.snapshot(id);
+          return { ...live, resultRevision: snapshot?.resultRevision ?? 0, requestId: snapshot?.requestId, eventResult: snapshot };
+        },
+      } as RemoteGatewayDependencies), () => hooks);
+      gatewayUrl = await listen(createServer((req, res) => { void handler(req, res, new URL(req.url!, 'http://localhost').pathname); }));
+      hooks.signal('bot-session', 'completed');
+      const delivering = hooks.drain();
+      await vi.waitFor(() => expect(AgentMessagesRepository.listTail).toHaveBeenCalled());
+      expect(send).not.toHaveBeenCalled();
+      persist([
+        { direction: 'input', content: 'Reply exactly: Nimbalyst webhook smoke test passed.' },
+        { direction: 'output', content: JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', text: reply, phase: 'final_answer' } } }) },
+        { direction: 'input', content: '<SYSTEM_REMINDER>Name the session.</SYSTEM_REMINDER>', metadata: reminder },
+        { direction: 'output', content: JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', text: 'Session metadata updated.' } } }), metadata: reminder },
+      ]);
+      await delivering;
+      expect(results).toHaveLength(2);
+      expect(results[0].latestResponse).toBe(reply);
+      expect(results[1].latestResponse).toBe(reply);
+      expect(send).toHaveBeenCalledTimes(1);
+      hooks.signal('bot-session', 'completed'); await hooks.drain();
+      expect(send).toHaveBeenCalledTimes(1);
+      for (const [token, workspace, status] of [[foreign.token, '/ws', 403], [bot.token, '/foreign', 403], ['', '/ws', 401]] as const) {
+        const denied = await fetch(`${gatewayUrl}/bot/v1/sessions/bot-session/result?workspacePath=${encodeURIComponent(workspace)}`, { headers: { Authorization: `Bearer ${token}` } });
+        expect(denied.status).toBe(status);
+      }
+    } finally {
+      for (const server of servers) { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); }
+    }
+  });
+  it('captures the Codex final answer before a trailing session-naming reminder without reviving an older user turn', async () => {
+    vi.mocked(AISessionsRepository.get).mockResolvedValue({ id: 'bot-session', workspacePath: '/ws' } as any);
+    vi.mocked(database.query).mockImplementation(async (sql: string) => ({ rows: sql.includes('FROM ai_sessions') ? [{ status: 'idle' }] : sql.includes('ORDER BY created_at DESC LIMIT 1') ? [{ status: 'completed' }] : [] }) as any);
+    vi.mocked(SessionFilesRepository.getFilesBySession).mockResolvedValue([]);
+    // Same persisted shapes/order as the real smoke-test session: Codex saved
+    // the final answer, then ran its internal session-naming reminder turn.
+    const reminder = { promptType: 'system_reminder', reminderKind: 'session_naming' };
+    const messages = [
+      { direction: 'input', content: 'Reply exactly: Nimbalyst webhook smoke test passed.' },
+      { direction: 'output', content: JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', text: 'Nimbalyst webhook smoke test passed.', phase: 'final_answer' } } }) },
+      { direction: 'output', content: JSON.stringify({ method: 'turn/completed', params: { turn: { status: 'completed' } } }) },
+      { direction: 'input', content: '<SYSTEM_REMINDER>Name the session.</SYSTEM_REMINDER>', metadata: reminder },
+      { direction: 'output', content: JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', text: 'Session metadata updated.', phase: 'final_answer' } } }), metadata: reminder },
+    ];
+    vi.mocked(AgentMessagesRepository.listTail).mockResolvedValue(messages as any);
+    const service = MetaAgentService.getInstance();
+    const result = await service.getBotSessionResult('/ws', 'bot-session');
+    expect(result.latestResponse).toBe('Nimbalyst webhook smoke test passed.');
+    expect(JSON.stringify(result)).not.toMatch(/SYSTEM_REMINDER|Session metadata updated/);
+    vi.mocked(AgentMessagesRepository.listTail).mockResolvedValue([...messages, { direction: 'input', content: 'A genuine new request with no reply' }, ...messages.slice(3)] as any);
+    expect((await service.getBotSessionResult('/ws', 'bot-session')).latestResponse).toBeNull();
+    vi.mocked(AgentMessagesRepository.listTail).mockResolvedValue(messages.slice(3) as any);
+    expect((await service.getBotSessionResult('/ws', 'bot-session')).latestResponse).toBeNull();
+  });
   it('reads the newest turn without exposing inputs, deduplicates files, and reports missing evidence honestly', async () => {
     vi.mocked(AISessionsRepository.get).mockResolvedValue({ id: 'bot-session', workspacePath: '/ws' } as any);
     vi.mocked(database.query).mockImplementation(async (sql: string) => ({ rows: sql.includes('FROM ai_sessions') ? [{ status: 'idle' }] : sql.includes('ORDER BY created_at DESC LIMIT 1') ? [{ status: 'completed' }] : [] }) as any);

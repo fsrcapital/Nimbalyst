@@ -1053,9 +1053,13 @@ export class MetaAgentService {
         `SELECT id FROM queued_prompts WHERE session_id = $1 AND status IN ('pending', 'executing') LIMIT 1`, [sessionId]),
     ]);
     if (!status || typeof status.status !== 'string') throw new Error('Session state is not available yet.');
+    // Codex can run a session-naming reminder after persisting its final reply.
+    // That internal input and its tagged output are not a new user turn.
+    // Keep a genuine later input as the boundary even when it has no reply.
+    const userTurnMessages = messages.filter((m) => m.metadata?.promptType !== 'system_reminder');
     let lastInput = -1;
-    for (let i = messages.length - 1; i >= 0; i--) if (messages[i].direction === 'input') { lastInput = i; break; }
-    const turn = messages.slice(lastInput + 1);
+    for (let i = userTurnMessages.length - 1; i >= 0; i--) if (userTurnMessages[i].direction === 'input') { lastInput = i; break; }
+    const turn = userTurnMessages.slice(lastInput + 1);
     const text = turn.filter((m) => m.direction === 'output').map((m) => extractMessageText(m.content, m.metadata)).filter(Boolean).join('\n\n');
     const errors = turn.flatMap((m) => {
       try { const value = JSON.parse(m.content); return typeof value.error === 'string' ? [value.error] : []; } catch { return []; }

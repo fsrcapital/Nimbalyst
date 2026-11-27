@@ -71,6 +71,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Session creation, naming, archiving, deletion
 - Launch a new session from any workspace mode with the reusable composer popup (Cmd+Shift+N), including model/mode controls, mentions, slash commands, and attachments
 - Session search with full-text index (Cmd+L)
+- The desktop session list can hide AI-delegated sessions while preserving the current search.
 - Session pinning
 - Session branching / forking
 - Session tags and phase tracking

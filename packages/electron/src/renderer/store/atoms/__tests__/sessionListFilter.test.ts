@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { SessionMeta } from '@nimbalyst/runtime';
 import {
   isWorkstreamParentSession,
+  matchesSessionListDelegation,
   matchesSessionListTag,
   VIRTUAL_TAG_WORKSTREAMS,
   VIRTUAL_TAG_WORKTREE,
@@ -60,5 +61,33 @@ describe('session list virtual tags', () => {
     expect(matchesSessionListTag(worktreeSession, VIRTUAL_TAG_WORKTREE, registry)).toBe(true);
     expect(matchesSessionListTag(standalone, 'feature', registry)).toBe(true);
     expect(matchesSessionListTag(standalone, 'missing', registry)).toBe(false);
+  });
+});
+
+describe('delegated session visibility', () => {
+  it('hides sessions by AI creator independently of hierarchy, worktree, pin, or archive state', () => {
+    const sessions = [
+      session({ id: 'main' }),
+      session({ id: 'manual-child', parentSessionId: 'group' }),
+      session({ id: 'delegated', createdBySessionId: 'main' }),
+      session({ id: 'delegated-child', createdBySessionId: 'main', parentSessionId: 'group' }),
+      session({ id: 'delegated-worktree', createdBySessionId: 'main', worktreeId: 'wt', isPinned: true }),
+      session({ id: 'delegated-archived', createdBySessionId: 'main', isArchived: true }),
+    ];
+    const registry = new Map(sessions.map(s => [s.id, s]));
+    expect(sessions.filter(s => matchesSessionListDelegation(s, false, registry)).map(s => s.id))
+      .toEqual(['main', 'manual-child']);
+    expect(sessions.filter(s => matchesSessionListDelegation(s, true, registry))).toEqual(sessions);
+  });
+
+  it('uses current registry metadata for search results and stale children, falling back for unloaded sessions', () => {
+    const registry = new Map([
+      ['search-result', session({ id: 'search-result', createdBySessionId: 'main' })],
+      ['stale-child', session({ id: 'stale-child', createdBySessionId: null })],
+    ]);
+    expect(matchesSessionListDelegation({ id: 'search-result' }, false, registry)).toBe(false);
+    expect(matchesSessionListDelegation({ id: 'stale-child', createdBySessionId: 'main' }, false, registry)).toBe(true);
+    expect(matchesSessionListDelegation({ id: 'unloaded', createdBySessionId: 'main' }, false, registry)).toBe(false);
+    expect(matchesSessionListDelegation({ id: 'legacy' }, false, registry)).toBe(true);
   });
 });

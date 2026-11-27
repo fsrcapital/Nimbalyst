@@ -65,9 +65,11 @@ import { workspaceSessionTurnActivityAtom } from '../../store/atoms/sessionActiv
 import { sessionKanbanTagsAtom } from '../../store/atoms/sessionKanban';
 import {
   isWorkstreamParentSession,
+  matchesSessionListDelegation,
   matchesSessionListTag,
   SESSION_LIST_VIRTUAL_TAGS,
   sessionListTagFilterAtom,
+  showDelegatedSessionsAtom,
   VIRTUAL_TAG_WORKSTREAMS,
   VIRTUAL_TAG_WORKTREE,
 } from '../../store/atoms/sessionListFilter';
@@ -327,6 +329,8 @@ const SessionHistoryComponent: React.FC = () => {
   const atomLoading = useAtomValue(sessionListLoadingAtom);
   const showArchivedAtom = useAtomValue(showArchivedSessionsAtom);
   const setShowArchivedAtom = useSetAtom(showArchivedSessionsAtom);
+  const showDelegated = useAtomValue(showDelegatedSessionsAtom);
+  const setShowDelegated = useSetAtom(showDelegatedSessionsAtom);
   const refreshSessions = useSetAtom(refreshSessionListAtom);
   const updateSessionStore = useSetAtom(updateSessionStoreAtom);
   const removeSessionFromAtom = useSetAtom(removeSessionFullAtom);
@@ -409,7 +413,14 @@ const SessionHistoryComponent: React.FC = () => {
     return count;
   }, [sessionRegistry, workspacePath, selectedRemoteHost]);
 
-  const [sessions, setSessions] = useState<SessionItem[]>([]); // Filtered sessions to display
+  const [filteredSessions, setSessions] = useState<SessionItem[]>([]);
+  const matchesDelegation = useCallback(
+    (session: Pick<SessionMeta, 'id' | 'createdBySessionId'>) =>
+      matchesSessionListDelegation(session, showDelegated, sessionRegistry),
+    [showDelegated, sessionRegistry],
+  );
+  // Derive visibility after title/content search so toggling preserves search results.
+  const sessions = useMemo(() => filteredSessions.filter(matchesDelegation), [filteredSessions, matchesDelegation]);
   const loading = atomLoading && allSessions.length === 0; // Only show loading on initial load
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -459,8 +470,8 @@ const SessionHistoryComponent: React.FC = () => {
   const setViewMode = useSetAtom(setViewModeAtom);
   const posthog = usePostHog();
   const needsAttentionEntries = useMemo(
-    () => getNeedsAttentionEntries(sessionRegistry, workspacePath),
-    [sessionRegistry, workspacePath],
+    () => getNeedsAttentionEntries(sessionRegistry, workspacePath).filter(entry => matchesDelegation(entry.session)),
+    [sessionRegistry, workspacePath, matchesDelegation],
   );
   const attentionWorktreeLabels = useMemo(() => {
     const labels = new Map<string, string>();
@@ -730,6 +741,7 @@ const SessionHistoryComponent: React.FC = () => {
           updatedAt: s.updatedAt,
           provider: s.provider || 'claude',
           model: s.model,
+          createdBySessionId: s.createdBySessionId || null,
           sessionType: s.sessionType || 'session',
           messageCount: s.messageCount || 0,
           isArchived: s.isArchived || false,
@@ -2301,6 +2313,7 @@ const SessionHistoryComponent: React.FC = () => {
       }
     }
     for (const child of sessionRegistry.values()) {
+      if (!matchesDelegation(child)) continue;
       if (child.parentSessionId && worktreeSessionIds.has(child.parentSessionId) && !child.worktreeId) {
         // Find which worktree group the parent belongs to
         const parent = sessions.find(s => s.id === child.parentSessionId);
@@ -2318,7 +2331,7 @@ const SessionHistoryComponent: React.FC = () => {
     }
 
     return groups;
-  }, [sessions, sortBy, sessionRegistry, getDisplayedOrderTimestamp]);
+  }, [sessions, sortBy, sessionRegistry, getDisplayedOrderTimestamp, matchesDelegation]);
 
   // Get all worktree IDs for batch fetching
   const sortedWorktreeIds = useMemo(() => {
@@ -2389,7 +2402,7 @@ const SessionHistoryComponent: React.FC = () => {
         const isWorkstream = (session.childCount ?? 0) > 0;
         if (isWorkstream) {
           // Create workstream item with cached children (or empty array if not loaded yet)
-          const cachedChildren = workstreamChildrenCache.get(session.id) || [];
+          const cachedChildren = (workstreamChildrenCache.get(session.id) || []).filter(matchesDelegation);
 
           // For workstreams, use the maximum updatedAt from all children for sorting
           // This ensures workstreams appear based on their most recent activity
@@ -2602,7 +2615,7 @@ const SessionHistoryComponent: React.FC = () => {
     }
 
     return result as Record<TimeGroupKey | 'Pinned' | 'Meta Agent', UnifiedListItem[]>;
-  }, [sessions, worktreeGroupsData, sortBy, worktreeCache, workstreamChildrenCache, blitzCache, superLoops, showArchived, isMetaAgentEnabled, getDisplayedOrderRank, getDisplayedOrderTimestamp, compareSessionOrder, compareUnifiedItems]);
+  }, [sessions, worktreeGroupsData, sortBy, worktreeCache, workstreamChildrenCache, blitzCache, superLoops, showArchived, isMetaAgentEnabled, getDisplayedOrderRank, getDisplayedOrderTimestamp, compareSessionOrder, compareUnifiedItems, matchesDelegation]);
 
   const groupKeys = Object.keys(groupedItems) as (TimeGroupKey | 'Pinned' | 'Meta Agent')[];
 
@@ -3403,6 +3416,20 @@ const SessionHistoryComponent: React.FC = () => {
           </svg>
         </button>
         )}
+        <button
+          type="button"
+          className={`session-history-delegated-filter flex items-center justify-center px-1.5 py-1 text-xs rounded border cursor-pointer transition-all duration-150 outline-none ${showDelegated ? 'bg-[var(--nim-primary)] border-[var(--nim-primary)] text-white hover:opacity-90' : 'border-[var(--nim-border)] bg-[var(--nim-bg-secondary)] text-[var(--nim-text-faint)] hover:bg-[var(--nim-bg-tertiary)] hover:border-[var(--nim-primary)] hover:text-[var(--nim-text)]'}`}
+          onClick={() => {
+            clearSelection();
+            setShowDelegated(value => !value);
+          }}
+          title={showDelegated ? 'Hide AI-delegated sessions' : 'Show AI-delegated sessions'}
+          aria-label={showDelegated ? 'Hide AI-delegated sessions' : 'Show AI-delegated sessions'}
+          aria-pressed={showDelegated}
+          data-testid="session-history-delegated-filter"
+        >
+          <MaterialSymbol icon="account_tree" size={14} />
+        </button>
         {(() => {
           if (showNeedsAttention) {
             return (
@@ -3414,7 +3441,7 @@ const SessionHistoryComponent: React.FC = () => {
               </span>
             );
           }
-          const hasFilter = searchQuery.trim().length > 0 || tagFilter.tags.length > 0;
+          const hasFilter = searchQuery.trim().length > 0 || tagFilter.tags.length > 0 || !showDelegated;
           const visibleCount = sessions.length;
           const totalLabel = `${iosMatchCount} non-archived session${iosMatchCount === 1 ? '' : 's'} in this workspace (matches the iOS project list count)`;
           const title = hasFilter

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAICodexProvider } from '../OpenAICodexProvider';
 import { configureMcpServers } from '../../services/mcpServerConfig';
@@ -31,6 +32,55 @@ describe('OpenAICodexProvider persistence', () => {
   afterEach(() => {
     configureMcpServers({ mcpServerPort: null });
     AgentMessagesRepository.clearStore();
+  });
+
+  it('awaits persistence of an app-server final answer before yielding completion', async () => {
+    const reply = 'Nimbalyst webhook smoke test passed.';
+    let release!: () => void;
+    const committed = new Promise<void>((resolve) => { release = resolve; });
+    let writingFinal = false;
+    AgentMessagesRepository.setStore({
+      async create(message) {
+        if (message.direction === 'output' && message.content.includes('agentMessage')) {
+          writingFinal = true;
+          await committed;
+        }
+        createdMessages.push(message);
+      },
+      async list() { return []; },
+    });
+    const protocol = {
+      platform: 'codex-app-server',
+      async createSession() { return { id: 'thread-final', platform: 'codex-app-server', raw: {} }; },
+      async resumeSession() { throw new Error('not used'); },
+      async forkSession() { throw new Error('not used'); },
+      async *sendMessage() {
+        yield { type: 'raw_event', metadata: { transport: 'app-server', method: 'item/completed', params: {
+          threadId: 'thread-final', turnId: 'turn-final', item: { id: 'answer', type: 'agentMessage', text: reply, phase: 'final_answer' },
+        } } };
+        yield { type: 'text', content: reply };
+        yield { type: 'complete', content: reply };
+      },
+      abortSession: vi.fn(), cleanupSession: vi.fn(),
+    } as any;
+    const provider = new OpenAICodexProvider({}, { transport: 'app-server', protocol,
+      permissionService: { resolvePermission: vi.fn(), rejectAllPending: vi.fn(), clearSessionCache: vi.fn() } as any });
+    await provider.initialize({ model: 'openai-codex:gpt-5' });
+    const complete = vi.fn();
+    const consuming = (async () => {
+      for await (const chunk of provider.sendMessage('Reply exactly with the smoke-test result.', undefined, 'session-final', [], process.cwd())) {
+        if (chunk.type === 'complete') {
+          expect(createdMessages.some((m) => m.direction === 'output' && m.content.includes(reply))).toBe(true);
+          complete();
+        }
+      }
+    })();
+    await vi.waitFor(() => expect(writingFinal).toBe(true));
+    expect(complete).not.toHaveBeenCalled();
+    release();
+    await consuming;
+    expect(complete).toHaveBeenCalledOnce();
+    expect(createdMessages.find((m) => m.direction === 'output')).toMatchObject({ metadata: expect.objectContaining({ transport: 'app-server' }) });
   });
 
   it('persists each raw_event output as an agent message row', async () => {
