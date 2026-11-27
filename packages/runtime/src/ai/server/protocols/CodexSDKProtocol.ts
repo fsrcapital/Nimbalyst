@@ -30,6 +30,7 @@ import { buildDocumentAttachmentPromptText } from '../providers/codex/documentAt
 import { describeCodexConfigError } from './codexConfigError';
 import { resolveCodexPermissionProfile } from './codexPermissionProfile';
 import { clampEffortLevel, parseEffortLevel } from '../effortLevels';
+import { DEFAULT_MODELS } from '../../modelConstants';
 import {
   AgentProtocol,
   ProtocolSession,
@@ -404,7 +405,7 @@ export class CodexSDKProtocol implements AgentProtocol {
     );
 
     const baseOptions = {
-      model: options.model || 'gpt-5',
+      model: options.model || DEFAULT_MODELS['openai-codex'].replace(/^openai-codex:/, ''),
       workingDirectory: options.workspacePath,
       skipGitRepoCheck: true,
       approvalPolicy: permissionProfile.approvalPolicy,

@@ -51,7 +51,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 
 - Claude Code (Agent SDK with MCP, file access, plan mode, sub-agents)
 - Claude Code CLI (off by default; the genuine CLI driven in a terminal, with a raw-terminal drawer for its native pickers and mid-session `/model` switching)
-- OpenAI Codex (SDK / app-server transport with MCP support)
+- OpenAI Codex (SDK / app-server transport with MCP support); model discovery reads the bundled Codex catalog so newly supported models appear without a Nimbalyst release, with a built-in fallback when discovery is unavailable
 - OpenAI Codex over ACP
 - GitHub Copilot CLI (ACP)
 - Grok Build (ACP)

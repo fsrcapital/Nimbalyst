@@ -30,6 +30,8 @@ import { ToolPermissionService } from '../permissions/ToolPermissionService';
 import { PermissionMode, TrustChecker, PermissionPatternSaver, PermissionPatternChecker, SecurityLogger } from './ProviderPermissionMixin';
 import { CodexSdkModuleLike, loadCodexSdkModule } from './codex/codexSdkLoader';
 import { resolvePackagedCodexBinaryPath } from './codex/codexBinaryPath';
+import { resolveCodexBinaryPath } from '../protocols/codexAppServer/codexAppServerBinary';
+import { listCodexCatalogModels, type CodexCatalogModel } from '../protocols/codexAppServer/modelCatalog';
 import { McpConfigService } from '../services/McpConfigService';
 import { getMcpConfigService, isInternalMcpServerEnabled, areTrackerToolsEnabled, resolveTrackersWorkspacePath } from '../services/mcpServerConfig';
 import { MCPServerConfig } from '../../../types/MCPServerConfig';
@@ -82,6 +84,8 @@ interface OpenAICodexProviderDeps {
 }
 
 interface OpenAICodexModelDiscoveryDeps {
+  /** Reads the bundled binary catalog without starting an agent session. */
+  listCatalogModels?: (apiKey?: string) => Promise<CodexCatalogModel[]>;
   loadSdkModule?: () => Promise<CodexSdkModuleLike>;
 }
 
@@ -121,8 +125,10 @@ export class OpenAICodexProvider extends BaseAgentProvider {
     contextWindow: number;
     maxTokens: number;
   }> = [
-    // GPT-6 catalog entries require codex >= 0.153.0 (Astra) and >= 0.155.0
-    // (Sol, Luna); Codex uses a 272k default context window for this family.
+    // GPT-6.2 models require codex >= 0.171.0. Sol defaults to 500k context;
+    // Astra and the older GPT-6 entries below default to 272k.
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', contextWindow: 500000, maxTokens: 128000 },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', contextWindow: 272000, maxTokens: 128000 },
     { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', contextWindow: 272000, maxTokens: 128000 },
     { id: 'gpt-6-sol', name: 'GPT-6 Sol', contextWindow: 272000, maxTokens: 128000 },
     { id: 'gpt-6-astra', name: 'GPT-6 Astra', contextWindow: 272000, maxTokens: 128000 },
@@ -135,6 +141,8 @@ export class OpenAICodexProvider extends BaseAgentProvider {
     { id: 'gpt-5.4-mini', name: 'GPT-5.4 Mini', contextWindow: 400000, maxTokens: 128000 },
   ];
   private static readonly MODEL_FALLBACK_PRIORITY: ReadonlyArray<string> = [
+    'gpt-6.2-sol',
+    'gpt-6.1-sol',
     'gpt-6-sol',
     'gpt-6-luna',
     'gpt-5.6-sol',
@@ -560,9 +568,63 @@ export class OpenAICodexProvider extends BaseAgentProvider {
     apiKey?: string,
     deps?: OpenAICodexModelDiscoveryDeps,
   ): Promise<AIModel[]> {
-    const sdkModels = await OpenAICodexProvider.getModelsFromSdk(apiKey, deps);
-    const apiModels = await OpenAICodexProvider.getModelsFromOpenAI(apiKey);
-    return OpenAICodexProvider.getPreferredModels(sdkModels, apiModels);
+    const [catalogModels, sdkModels, apiModels] = await Promise.all([
+      OpenAICodexProvider.getModelsFromCatalog(apiKey, deps),
+      OpenAICodexProvider.getModelsFromSdk(apiKey, deps),
+      OpenAICodexProvider.getModelsFromOpenAI(apiKey),
+    ]);
+    return OpenAICodexProvider.mergeCatalogModels(
+      catalogModels,
+      OpenAICodexProvider.getPreferredModels(sdkModels, apiModels),
+    );
+  }
+
+  /**
+   * Read the bundled codex binary's own model catalog (#1891). An injected
+   * `loadSdkModule` without `listCatalogModels` means the caller is exercising
+   * the legacy SDK path, the same convention the constructor uses to pick the
+   * transport, so no app-server child is spawned for it.
+   */
+  private static async getModelsFromCatalog(
+    apiKey?: string,
+    deps?: OpenAICodexModelDiscoveryDeps,
+  ): Promise<CodexCatalogModel[]> {
+    const lister = deps?.listCatalogModels
+      ?? (deps?.loadSdkModule
+        ? undefined
+        : (key?: string) => listCodexCatalogModels({
+          binaryPath: resolveCodexBinaryPath(resolvePackagedCodexBinaryPath),
+          apiKey: key,
+        }));
+    if (!lister) return [];
+    try {
+      return await lister(apiKey);
+    } catch (error) {
+      console.warn('[OpenAICodexProvider] codex model/list unavailable; using the built-in model list:', error);
+      return [];
+    }
+  }
+
+  /**
+   * Add catalog models the built-in list does not know yet, ahead of the
+   * built-in list, so a model shipped in a newer codex is selectable without
+   * a Nimbalyst release. Hidden catalog entries stay hidden. Built-in models
+   * absent from the catalog are kept: codex hides older models from its
+   * picker but still runs them, and existing sessions may use them.
+   */
+  static mergeCatalogModels(catalogModels: CodexCatalogModel[], builtInModels: AIModel[]): AIModel[] {
+    const known = new Set(builtInModels.map((model) => OpenAICodexProvider.toRawModelId(model.id)));
+    const extras: AIModel[] = [];
+    for (const catalogModel of catalogModels) {
+      if (catalogModel.hidden || known.has(catalogModel.id)) continue;
+      known.add(catalogModel.id);
+      extras.push({
+        id: ModelIdentifier.create('openai-codex', catalogModel.id).combined,
+        name: catalogModel.displayName || catalogModel.id,
+        provider: 'openai-codex' as AIProviderType,
+      });
+    }
+    return [...extras, ...builtInModels];
   }
 
   private static getFallbackModels() {
@@ -1925,7 +1987,7 @@ export class OpenAICodexProvider extends BaseAgentProvider {
     const resolved = parsed ? parsed.model : configured.replace(/^openai-codex:/, '');
     const normalized = resolved.toLowerCase();
     if (normalized === 'openai-codex-cli' || normalized === 'default' || normalized === 'cli') {
-      return 'gpt-6-sol';
+      return OpenAICodexProvider.DEFAULT_MODEL.replace(/^openai-codex:/, '');
     }
 
     // Pass the model directly to the Codex SDK without pre-validation.

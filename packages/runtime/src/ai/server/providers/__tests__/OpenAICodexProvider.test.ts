@@ -232,7 +232,7 @@ describe('OpenAICodexProvider', () => {
   });
 
   it('returns fallback models when SDK model discovery is unavailable', async () => {
-    expect(OpenAICodexProvider.DEFAULT_MODEL).toBe('openai-codex:gpt-6-sol');
+    expect(OpenAICodexProvider.DEFAULT_MODEL).toBe('openai-codex:gpt-6.2-sol');
 
     const models = await OpenAICodexProvider.getModels(undefined, {
       loadSdkModule: async () => {
@@ -255,6 +255,8 @@ describe('OpenAICodexProvider', () => {
 
   it('leads the Codex roster with the GPT-6 models and keeps them out of the ACP roster', async () => {
     const expectedCodexModelIds = [
+      'gpt-6.2-sol',
+      'gpt-6.2-astra',
       'gpt-6.1-sol',
       'gpt-6-sol',
       'gpt-6-astra',
@@ -285,10 +287,41 @@ describe('OpenAICodexProvider', () => {
     );
   });
 
-  it('normalizes legacy codex default aliases to the GPT-6 Sol default', () => {
-    expect(OpenAICodexProvider.normalizeModelSelection('openai-codex:openai-codex-cli')).toBe('openai-codex:gpt-6-sol');
-    expect(OpenAICodexProvider.normalizeModelSelection('openai-codex:default')).toBe('openai-codex:gpt-6-sol');
-    expect(OpenAICodexProvider.normalizeModelSelection('cli')).toBe('openai-codex:gpt-6-sol');
+  // #1891: discover new models without requiring a Nimbalyst release.
+  it('keeps new catalog models selectable without duplicating built-ins or exposing hidden entries', async () => {
+    const listCatalogModels = vi.fn(async () => [
+      { id: 'gpt-future', displayName: 'Future', hidden: false, isDefault: false },
+      { id: 'gpt-future', hidden: false, isDefault: false },
+      { id: 'gpt-6.2-sol', hidden: false, isDefault: true },
+      { id: 'internal', hidden: true, isDefault: false },
+    ]);
+    const models = await OpenAICodexProvider.getModels(undefined, {
+      listCatalogModels,
+      loadSdkModule: async () => { throw new Error('SDK has no model listing'); },
+    });
+    expect(listCatalogModels).toHaveBeenCalledWith(undefined);
+    expect(models[0]).toEqual({ id: 'openai-codex:gpt-future', name: 'Future', provider: 'openai-codex' });
+    const ids = models.map((model) => model.id);
+    expect(ids.filter((id) => id === 'openai-codex:gpt-future')).toHaveLength(1);
+    expect(ids.filter((id) => id === 'openai-codex:gpt-6.2-sol')).toHaveLength(1);
+    expect(ids).not.toContain('openai-codex:internal');
+    expect(ids).toContain('openai-codex:gpt-5.4-mini');
+    expect(models.find((model) => model.id === 'openai-codex:gpt-6.2-sol')).toMatchObject({ contextWindow: 500000 });
+  });
+
+  it('keeps built-in models available when catalog discovery fails', async () => {
+    const models = await OpenAICodexProvider.getModels(undefined, {
+      listCatalogModels: async () => { throw new Error('app-server unavailable'); },
+      loadSdkModule: async () => { throw new Error('SDK unavailable'); },
+    });
+    expect(models[0].id).toBe('openai-codex:gpt-6.2-sol');
+    expect(models.map((model) => model.id)).toContain('openai-codex:gpt-5.4-mini');
+  });
+
+  it('normalizes legacy codex default aliases to the GPT-6.2 Sol default', () => {
+    expect(OpenAICodexProvider.normalizeModelSelection('openai-codex:openai-codex-cli')).toBe('openai-codex:gpt-6.2-sol');
+    expect(OpenAICodexProvider.normalizeModelSelection('openai-codex:default')).toBe('openai-codex:gpt-6.2-sol');
+    expect(OpenAICodexProvider.normalizeModelSelection('cli')).toBe('openai-codex:gpt-6.2-sol');
   });
 
   it.each([
@@ -358,7 +391,7 @@ describe('OpenAICodexProvider', () => {
         provider: 'openai-codex',
       }),
     ]));
-    expect(models).toHaveLength(10);
+    expect(models).toHaveLength(12);
   });
 
   it('preserves CLI auth when initialized without an API key', async () => {
@@ -1719,7 +1752,7 @@ describe('OpenAICodexProvider', () => {
     expect(errorChunk?.error).toContain('permission mode');
   });
 
-  it('maps default codex cli aliases to gpt-6-sol when starting a thread', async () => {
+  it('maps default codex cli aliases to gpt-6.2-sol when starting a thread', async () => {
     const startThread = vi.fn((config: { model: string }) => ({
       id: 'thread-legacy',
       runStreamed: async () => ({
@@ -1759,7 +1792,7 @@ describe('OpenAICodexProvider', () => {
 
     expect(startThread).toHaveBeenCalledTimes(1);
     const startArgs = (startThread.mock.calls as unknown as [Record<string, unknown>][])[0][0];
-    expect(startArgs.model).toBe('gpt-6-sol');
+    expect(startArgs.model).toBe('gpt-6.2-sol');
   });
 
   it('maps removed codex aliases to supported model ids', async () => {

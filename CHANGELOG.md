@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- Codex supports GPT-6.2 Sol and Astra, defaults to Sol, and discovers newly supported models automatically.
 - Embedded browser tabs support website sign-in and optional Windows Credential Manager storage for staging HTTP and WordPress logins.
 - External bots can delegate Claude and Codex tasks, receive session webhooks with delivery diagnostics, fetch results, exchange follow-ups, and control session cache warming through scoped desktop connections.
 - Claude Sonnet 5.5 is available in the Claude API, Claude Agent, and Claude Code CLI model pickers.
