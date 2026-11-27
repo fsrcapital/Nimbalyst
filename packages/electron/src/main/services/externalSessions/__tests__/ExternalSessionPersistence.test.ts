@@ -49,6 +49,15 @@ describe.each(['pglite', 'sqlite'] as const)('ExternalSessionPersistence (%s)', 
   const append = (expectedCursor: ExternalCursor | null, next: ExternalCursor, ids: string[], target = ref) => persistence.appendAndAdvance({ ref: target, sessionId: 'local', expectedCursor, cursor: next, messages: ids.map(message) });
   async function ids() { return (await db.query<{ provider_message_id: string }>('SELECT provider_message_id FROM ai_agent_messages ORDER BY id')).rows.map(row => row.provider_message_id); }
 
+  it('finds an interrupted first import while accepting cursor-only and legacy message-only imports', async () => {
+    expect(await persistence.emptyImportIds(['local'])).toEqual(new Set(['local']));
+    await append(null, cursor(10), []);
+    expect(await persistence.emptyImportIds(['local'])).toEqual(new Set());
+    await append(cursor(10), cursor(20), ['legacy']);
+    await db.query('DELETE FROM external_session_cursors WHERE session_id = $1', ['local']);
+    expect(await persistence.emptyImportIds(['local'])).toEqual(new Set());
+  });
+
   it('appends new entries, deduplicates replay and survives close/reopen with independent sidecar cursors', async () => {
     expect(await persistence.getCursor(ref)).toBeNull();
     await append(null, cursor(100), ['a', 'b']);

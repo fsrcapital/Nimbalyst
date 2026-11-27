@@ -13,6 +13,8 @@ import {
   persistAskUserQuestionTerminalResult,
 } from "../askUserQuestionFallbackResolution";
 import { deliverCodexQuestionAnswer } from "../codexQuestionDelivery";
+import { sessionFallbackMayCarryAnswer } from "../../../mcp/tools/interactivePromptFallback";
+import { hasLiveInteractivePrompt } from "../../../mcp/tools/interactivePromptLiveness";
 import type { AIServiceContext } from "./AIServiceContext";
 import { getTerminalSessionManager } from "../../TerminalSessionManager";
 import { ensureClaudeCliSession } from "../claudeCliLauncherSingleton";
@@ -127,6 +129,8 @@ export function registerAskUserQuestionAnswerHandler(
 
       const sessionFallbackChannel = `ask-user-question:${resolvedSessionId}`;
       const hasSessionFallbackWaiter =
+        !hasMcpWaiter &&
+        sessionFallbackMayCarryAnswer(session.provider, questionId) &&
         ipcMain.listenerCount(sessionFallbackChannel) > 0;
       if (hasSessionFallbackWaiter) {
         logger.main.info(
@@ -200,6 +204,10 @@ export function registerAskUserQuestionAnswerHandler(
           answers,
           cancelled: false,
         });
+
+        if (hasLiveInteractivePrompt(resolvedSessionId)) {
+          return { success: true };
+        }
 
         if (session.provider === "claude-code-cli") {
           if (!session.workspacePath) {

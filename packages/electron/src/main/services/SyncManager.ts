@@ -1,4 +1,5 @@
 import type { SessionSyncStatus } from '../../shared/sessionSyncStatus';
+import { aesGcmDecrypt } from '@nimbalyst/runtime/sync/aesGcm';
 import { directoryDeviceId } from './sync/directoryDeviceIdentity';
 import { remoteSessions } from './ai/remoteSessions';
 import Store from '../utils/privateSettingsStore';
@@ -1215,11 +1216,7 @@ export async function decryptMobileAttachments(
       const iv = Buffer.from(att.iv, 'base64');
 
       // Decrypt using AES-GCM (same format as iOS CryptoManager: ciphertext + tag concatenated)
-      const decrypted = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv },
-        key,
-        ciphertext,
-      );
+      const decrypted = await aesGcmDecrypt(key, iv, ciphertext);
 
       const imageBuffer = Buffer.from(decrypted);
       const result = await attachmentService.saveAttachment(

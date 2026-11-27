@@ -26,7 +26,7 @@ const {
 }));
 
 vi.mock('simple-git', () => ({
-  default: () => ({
+  simpleGit: () => ({
     status: mockStatus,
     log: mockLog,
   }),

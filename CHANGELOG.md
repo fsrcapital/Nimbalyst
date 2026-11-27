@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Codex shows approval prompts for restricted edits and commands in Ask Every Time mode.
+- Queued Codex prompts wait their turn, and answers close the question they belong to.
+- Desktop personal sync survives a native encryption error that could close the app.
+- Windows session imports handle large file IDs and offer to retry interrupted imports.
+- Updated dependencies address security advisories in Git operations, MCP sign-in, and math rendering.
 - Codex questions appear once when desktop and mobile prompt records arrive together.
 - AI-spawned sessions show their originating session and delegated status.
 - Commit proposals recover after a project window reopens and report success only after a commit completes.

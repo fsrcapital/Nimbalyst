@@ -153,6 +153,8 @@
   "overrides": {
     "@anthropic-ai/claude-agent-sdk": "0.3.280",
     "prismjs": "^1.30.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "katex": "0.18.10",
     "vite": "^7.3.6",
     "zod": "^4.0.0",
     "concurrently": {

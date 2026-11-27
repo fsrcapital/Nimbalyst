@@ -13,6 +13,7 @@ import {
   resolveGitCommitProposalPromptId,
 } from "../services/ai/gitCommitProposalPromptUtils";
 import { setSessionPendingPrompt } from "../services/ai/pendingPromptPersistence";
+import { sessionFallbackMayCarryAnswer } from "../mcp/tools/interactivePromptFallback";
 import { deliverCodexQuestionAnswer } from "../services/ai/codexQuestionDelivery";
 
 export function registerSessionPromptResponseHandler(): void {
@@ -295,7 +296,11 @@ export function registerSessionPromptResponseHandler(): void {
 
           const fallbackChannel =
             getRequestUserInputFallbackResponseChannel(sessionId);
-          if (!notifiedWaiter && ipcMain.listenerCount(fallbackChannel) > 0) {
+          if (
+            !notifiedWaiter &&
+            ipcMain.listenerCount(fallbackChannel) > 0 &&
+            sessionFallbackMayCarryAnswer((await AISessionsRepository.get(sessionId))?.provider, canonicalPromptId)
+          ) {
             notifiedWaiter = true;
             ipcMain.emit(fallbackChannel, null, {
               promptId: canonicalPromptId,
