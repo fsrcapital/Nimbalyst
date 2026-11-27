@@ -902,11 +902,14 @@ function workspaceKey(workspacePath: string): string {
 export const MAX_ATTACHED_FOLDERS = 8;
 
 /**
- * Normalize a root path the same way `workspaceKey` does, so the primary root
- * and an attached folder that differ only by a trailing slash compare equal.
+ * Compare attachment paths without a trailing separator while preserving
+ * filesystem roots such as / and C:\.
  */
 function normalizeRootPath(rootPath: string): string {
-  return path.normalize(rootPath).replace(/\/+$/, '');
+  const normalized = path.normalize(rootPath);
+  return normalized !== path.parse(normalized).root && normalized.endsWith(path.sep)
+    ? normalized.slice(0, -1)
+    : normalized;
 }
 
 /**

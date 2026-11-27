@@ -64,7 +64,7 @@ import { FileSnapshotCache } from '../FileSnapshotCache';
 import { logger } from '../../utils/logger';
 
 describe('FileSnapshotCache', () => {
-  const workspacePath = '/test/workspace';
+  const workspacePath = path.resolve('/test/workspace');
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -124,9 +124,9 @@ describe('FileSnapshotCache', () => {
       });
 
       mockReadFile.mockImplementation(async (filePath: string) => {
-        if (filePath.endsWith('src/modified.ts')) return 'working modified content';
-        if (filePath.endsWith('src/staged.ts')) return 'working staged content';
-        if (filePath.endsWith('src/new.ts')) return 'working new content';
+        if (filePath.endsWith(path.normalize('src/modified.ts'))) return 'working modified content';
+        if (filePath.endsWith(path.normalize('src/staged.ts'))) return 'working staged content';
+        if (filePath.endsWith(path.normalize('src/new.ts'))) return 'working new content';
         throw new Error('not found');
       });
 
@@ -308,7 +308,7 @@ describe('FileSnapshotCache', () => {
         'show abc123:src/clean.ts': 'committed clean content',
       });
       mockReadFile.mockImplementation(async (filePath: string) => {
-        if (filePath.endsWith('src/dirty.ts')) return 'working dirty content';
+        if (filePath.endsWith(path.normalize('src/dirty.ts'))) return 'working dirty content';
         throw new Error('not found');
       });
 

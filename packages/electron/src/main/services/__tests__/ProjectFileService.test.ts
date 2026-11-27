@@ -130,7 +130,7 @@ describe('ProjectFileService', () => {
     // must still line up with the renderer's non-canonical filePath and dirty-registry keys.
     const realDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'nimbalyst-project-real-')));
     const linkRoot = path.join(realDir, '..', `nimbalyst-project-link-${randomUUID()}`);
-    await fs.symlink(realDir, linkRoot);
+    await fs.symlink(realDir, linkRoot, process.platform === 'win32' ? 'junction' : 'dir');
     try {
       await fs.writeFile(path.join(realDir, 'board.tsx'), 'old source');
 
@@ -165,7 +165,7 @@ describe('ProjectFileService', () => {
   it('rejects workspace escape and symlink escape', async () => {
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'nimbalyst-project-outside-'));
     try {
-      await fs.symlink(outside, path.join(root, 'escape'));
+      await fs.symlink(outside, path.join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
       await expect(service.read(root, ['../outside.txt'])).rejects.toThrow('escapes the workspace');
       await expect(service.read(root, ['escape/secret.txt'])).rejects.toThrow('escapes the workspace');
     } finally {

@@ -10,7 +10,7 @@ import { entryToMessage } from "../claudeCodeImportCodec";
 vi.mock("node:fs/promises", { spy: true });
 let dir: string;
 let source: ClaudeCodeSource;
-const cwd = "/workspace/a.b";
+const cwd = path.resolve("/workspace/a.b");
 const timestamp = "2026-09-14T10:00:00.000Z";
 const entry = (uuid: string, content: unknown = "hello") => ({
   type: "user",

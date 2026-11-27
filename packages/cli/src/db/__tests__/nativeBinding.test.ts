@@ -30,7 +30,7 @@ function resourcesWithRealBinding(): string {
   mkdirSync(path.join(resources, 'node_modules'), { recursive: true });
   // Symlink rather than copy: the prebuilds are ~16 MB and require() resolves
   // through the link to the same package either way.
-  symlinkSync(realBetterSqlite, path.join(resources, 'node_modules', 'better-sqlite3'), 'dir');
+  symlinkSync(realBetterSqlite, path.join(resources, 'node_modules', 'better-sqlite3'), process.platform === 'win32' ? 'junction' : 'dir');
   return resources;
 }
 

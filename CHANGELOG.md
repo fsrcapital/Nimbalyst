@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Windows credential refresh succeeds on filesystems that cannot flush directory handles.
+- Git snapshots find files in nested folders on Windows.
+- Attached folders compare consistently with or without a trailing separator.
 - Codex shows approval prompts for restricted edits and commands in Ask Every Time mode.
 - Queued Codex prompts wait their turn, and answers close the question they belong to.
 - Desktop personal sync survives a native encryption error that could close the app.

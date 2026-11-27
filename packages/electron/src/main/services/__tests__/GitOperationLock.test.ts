@@ -178,7 +178,7 @@ describe('GitOperationLock', () => {
     const realRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'nim-lock-real-'));
     const linkedRepo = path.join(os.tmpdir(), `nim-lock-link-${process.pid}`);
     await fs.rm(linkedRepo, { force: true });
-    await fs.symlink(realRepo, linkedRepo);
+    await fs.symlink(realRepo, linkedRepo, process.platform === 'win32' ? 'junction' : 'dir');
 
     try {
       const order: string[] = [];

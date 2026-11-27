@@ -203,12 +203,12 @@ describe('HeadlessAgentMcpConfigService.sync', () => {
 
   it('creates the home file 0600, and leaves an existing file its own mode', async () => {
     await service.sync('cursor-agent', { trackers: { command: 'node' } }, workspace);
-    expect((await fs.stat(homeConfigPath())).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(homeConfigPath())).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600);
 
     await fs.chmod(homeConfigPath(), 0o644);
     await service.sync('cursor-agent', { other: { command: 'node' } }, workspace);
     // The user's own file keeps the permissions they (or Cursor) gave it.
-    expect((await fs.stat(homeConfigPath())).mode & 0o777).toBe(0o644);
+    expect((await fs.stat(homeConfigPath())).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o644);
   });
 
   it('does not rewrite an unchanged file', async () => {

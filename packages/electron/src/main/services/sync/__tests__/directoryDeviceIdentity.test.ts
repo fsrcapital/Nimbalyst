@@ -55,7 +55,7 @@ it("shares identity through symlinks and directory moves, but separates copied p
   const base = root();
   const original = join(base, "original");
   const first = directoryDeviceId(original, account);
-  symlinkSync(original, join(base, "alias"), "dir");
+  symlinkSync(original, join(base, "alias"), process.platform === "win32" ? "junction" : "dir");
   expect(directoryDeviceId(join(base, "alias"), account)).toBe(first);
   cpSync(original, join(base, "copy"), { recursive: true });
   expect(directoryDeviceId(join(base, "copy"), account)).not.toBe(first);

@@ -60,13 +60,14 @@ describe('working tree mutations', () => {
   it('does not expand a pathspec-magic filename while discarding changes', async () => {
     await initScratchRepo(tmpRoot);
     const magicPath = path.join(tmpRoot, ':(glob)**');
+    const supportsMagicFilename = process.platform !== 'win32';
     const unrelatedPath = path.join(tmpRoot, 'unrelated.txt');
-    await fs.writeFile(magicPath, 'baseline magic\n');
+    if (supportsMagicFilename) await fs.writeFile(magicPath, 'baseline magic\n');
     await fs.writeFile(unrelatedPath, 'baseline unrelated\n');
-    await git(['add', '--', ':(glob)**', 'unrelated.txt'], tmpRoot);
+    await git(['--literal-pathspecs', 'add', '--', ...(supportsMagicFilename ? [':(glob)**'] : []), 'unrelated.txt'], tmpRoot);
     await git(['commit', '-q', '-m', 'baseline'], tmpRoot);
 
-    await fs.writeFile(magicPath, 'changed magic\n');
+    if (supportsMagicFilename) await fs.writeFile(magicPath, 'changed magic\n');
     await fs.writeFile(unrelatedPath, 'changed unrelated\n');
 
     const operationLog = new GitOperationLogService({
@@ -76,7 +77,7 @@ describe('working tree mutations', () => {
     const result = await discardGitChanges(tmpRoot, [':(glob)**'], operationLog);
 
     expect(result.success).toBe(false);
-    expect(await fs.readFile(magicPath, 'utf8')).toBe('changed magic\n');
+    if (supportsMagicFilename) expect(await fs.readFile(magicPath, 'utf8')).toBe('changed magic\n');
     expect(await fs.readFile(unrelatedPath, 'utf8')).toBe('changed unrelated\n');
   });
 
