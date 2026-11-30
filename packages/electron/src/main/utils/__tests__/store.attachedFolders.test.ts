@@ -1,3 +1,4 @@
+import { normalize, parse } from 'node:path';
 // @vitest-environment node
 /**
  * Attached folders are the persisted definition of a multi-root workspace, and
@@ -30,8 +31,8 @@ vi.mock('electron-store', () => {
   return { default: FakeStore };
 });
 
-const PRIMARY = '/tmp/multi-root-primary';
-const ATTACHED = '/tmp/multi-root-attached';
+const PRIMARY = normalize('/tmp/multi-root-primary');
+const ATTACHED = normalize('/tmp/multi-root-attached');
 
 /** Mirrors `workspaceKey` in the store so fixtures can seed persisted state. */
 function keyFor(workspacePath: string): string {
@@ -54,6 +55,8 @@ describe('attached folders', () => {
 
     expect(getAttachedFolders(PRIMARY)).toEqual([]);
     expect(getWorkspaceRoots(PRIMARY)).toEqual([PRIMARY]);
+    const filesystemRoot = parse(PRIMARY).root;
+    expect(getWorkspaceRoots(filesystemRoot)).toEqual([filesystemRoot]);
   });
 
   it('attaches a folder and orders roots primary-first', async () => {
@@ -85,10 +88,10 @@ describe('attached folders', () => {
     const { attachFolderToWorkspace, getAttachedFolders, MAX_ATTACHED_FOLDERS } = await loadStore();
 
     for (let i = 0; i < MAX_ATTACHED_FOLDERS; i++) {
-      expect(attachFolderToWorkspace(PRIMARY, `/tmp/root-${i}`).ok).toBe(true);
+      expect(attachFolderToWorkspace(PRIMARY, normalize(`/tmp/root-${i}`)).ok).toBe(true);
     }
 
-    expect(attachFolderToWorkspace(PRIMARY, '/tmp/root-overflow')).toMatchObject({
+    expect(attachFolderToWorkspace(PRIMARY, normalize('/tmp/root-overflow'))).toMatchObject({
       ok: false,
       reason: 'cap-reached',
     });
@@ -99,14 +102,14 @@ describe('attached folders', () => {
     const { attachFolderToWorkspace, detachFolderFromWorkspace, getWorkspaceRoots } = await loadStore();
 
     attachFolderToWorkspace(PRIMARY, ATTACHED);
-    attachFolderToWorkspace(PRIMARY, '/tmp/multi-root-other');
+    attachFolderToWorkspace(PRIMARY, normalize('/tmp/multi-root-other'));
 
-    expect(detachFolderFromWorkspace(PRIMARY, `${ATTACHED}/`)).toEqual(['/tmp/multi-root-other']);
-    expect(getWorkspaceRoots(PRIMARY)).toEqual([PRIMARY, '/tmp/multi-root-other']);
+    expect(detachFolderFromWorkspace(PRIMARY, `${ATTACHED}/`)).toEqual([normalize('/tmp/multi-root-other')]);
+    expect(getWorkspaceRoots(PRIMARY)).toEqual([PRIMARY, normalize('/tmp/multi-root-other')]);
   });
 
   it('preserves a persisted list longer than the current cap', async () => {
-    const overCap = Array.from({ length: 12 }, (_, i) => `/tmp/persisted-${i}`);
+    const overCap = Array.from({ length: 12 }, (_, i) => normalize(`/tmp/persisted-${i}`));
     backing[keyFor(PRIMARY)] = { workspacePath: PRIMARY, attachedFolders: overCap };
 
     const { getAttachedFolders } = await loadStore();

@@ -26,7 +26,8 @@ import {
   LAST_SELECTED_ORG_SETTING_KEY,
   ORG_PROJECT_WALK_DISMISSED_SETTING_KEY,
 } from '../../shared/orgProjectWalk';
-import { omitModelsField } from '@nimbalyst/runtime/ai/server/utils/modelConfigUtils';
+import { normalizeCodexProviderConfig, omitModelsField } from '@nimbalyst/runtime/ai/server/utils/modelConfigUtils';
+import { normalizeWebAppAccessConfig, type WebAppAccessConfig } from '../services/WebAppAccess';
 import { planWorkstreamStatePrune } from './workstreamStatePrune';
 import type { WorktreeDefaultBaseSetting } from '../services/worktreeBaseBranch';
 import type { OpenCodeModelCatalogCache } from '@nimbalyst/runtime/ai/server';
@@ -112,6 +113,19 @@ export const DEFAULT_DATABASE_MAINTENANCE: DatabaseMaintenanceSettings = {
   // installs). VACUUM stays an explicit user step; this only frees pages.
   toolOutputRetentionDays: 30,
 };
+
+export interface PersistedWebPushSubscription {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+  deviceLabel?: string;
+  createdAt: number;
+}
+
+export interface PersistedWebPushState {
+  vapidPublicKey: string;
+  vapidPrivateKey: string;
+  subscriptions: PersistedWebPushSubscription[];
+}
 
 /** How the macOS menu bar fleet strip is drawn. See `getTrayStripStyle`. */
 export type TrayStripStyle = FleetStatusStyle;
@@ -276,6 +290,12 @@ interface AppStoreSchema {
     // Dev-only: override environment (defaults to 'production' even in dev builds)
     environment?: 'development' | 'production';
   };
+  // Direct desktop-gateway access for the browser Web App. This is purposely
+  // separate from sessionSync so PWA access cannot enable upstream sync.
+  webAppAccess?: WebAppAccessConfig;
+  // Browser push identity and per-device subscriptions for the paired Web App.
+  // This remains local to the desktop; private VAPID material is never returned.
+  webPush?: PersistedWebPushState;
   // Stytch Auth Configuration (project ID and public token only - secret stored in keychain)
   stytchAuth?: {
     projectId: string;
@@ -923,11 +943,14 @@ function workspaceKey(workspacePath: string): string {
 export const MAX_ATTACHED_FOLDERS = 8;
 
 /**
- * Normalize a root path the same way `workspaceKey` does, so the primary root
- * and an attached folder that differ only by a trailing slash compare equal.
+ * Compare attachment paths without a trailing separator while preserving
+ * filesystem roots such as / and C:\.
  */
 function normalizeRootPath(rootPath: string): string {
-  return path.normalize(rootPath).replace(/\/+$/, '');
+  const normalized = path.normalize(rootPath);
+  return normalized !== path.parse(normalized).root && normalized.endsWith(path.sep)
+    ? normalized.slice(0, -1)
+    : normalized;
 }
 
 /**
@@ -2270,6 +2293,22 @@ export function setSessionSyncConfig(config: SessionSyncConfig | undefined): voi
   } else {
     getAppStore().delete('sessionSync');
   }
+}
+
+export function getWebAppAccessConfig(): WebAppAccessConfig {
+  return normalizeWebAppAccessConfig(getAppStore().get('webAppAccess'));
+}
+
+export function setWebAppAccessConfig(config: WebAppAccessConfig): void {
+  getAppStore().set('webAppAccess', normalizeWebAppAccessConfig(config));
+}
+
+export function getWebPushState(): PersistedWebPushState | undefined {
+  return getAppStore().get('webPush');
+}
+
+export function setWebPushState(state: PersistedWebPushState): void {
+  getAppStore().set('webPush', state);
 }
 
 // Stytch Auth Configuration

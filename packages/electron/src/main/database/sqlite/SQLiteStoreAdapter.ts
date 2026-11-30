@@ -41,6 +41,7 @@ export interface SQLiteStoreAdapterOptions {
  * translator can't fold them in.
  */
 export interface StoreDbAdapter {
+  readonly dialect?: 'sqlite';
   query<T = unknown>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
   runTransaction(statements: Array<{ sql: string; params?: any[]; expectedRows?: number }>): Promise<void>;
 
@@ -100,6 +101,7 @@ export function createSQLiteStoreAdapter(
   _opts: SQLiteStoreAdapterOptions = {},
 ): StoreDbAdapter {
   return {
+    dialect: 'sqlite',
     runTransaction: (statements) => db.runTransaction(statements),
     async query<T = unknown>(sql: string, params: unknown[] = []): Promise<{ rows: T[] }> {
       // SQLiteDatabase.adaptSqlForSQLite handles dialect translation

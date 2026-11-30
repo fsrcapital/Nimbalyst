@@ -243,7 +243,12 @@ test('npx runs the published CLI even in a project that has its own @nimbalyst/c
     writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@nimbalyst/cli', version, bin: { nim: 'bin/nim.js' } }));
     writeFileSync(path.join(pkg, 'bin', 'nim.js'), '#!/usr/bin/env node\nconsole.log("LOCAL COPY");\n', { mode: 0o755 });
     mkdirSync(path.join(project, 'node_modules', '.bin'));
-    symlinkSync('../@nimbalyst/cli/bin/nim.js', path.join(project, 'node_modules', '.bin', 'nim'));
+    const bin = path.join(project, 'node_modules', '.bin');
+    if (process.platform === 'win32') {
+      writeFileSync(path.join(bin, 'nim.cmd'), '@echo off\r\nnode "%~dp0..\\@nimbalyst\\cli\\bin\\nim.js" %*\r\n');
+    } else {
+      symlinkSync('../@nimbalyst/cli/bin/nim.js', path.join(bin, 'nim'));
+    }
     writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'host', private: true }));
     const configs = buildPluginConfigs();
     const args = JSON.parse(configs.get('.mcp.json')).mcpServers['nimbalyst-session'].args

@@ -1,19 +1,21 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
-import { driveStrandedQueuesOnBoot } from '../bootQueueRecovery';
+import { driveStrandedQueuesOnBoot, RESTARTED_PROMPT_ERROR } from '../bootQueueRecovery';
 import { QueueDriveService } from '../QueueDriveService';
 import { runQueueDriveAttempt } from '../queueDriveAttempt';
 
-type DepOverrides = Partial<Omit<Parameters<typeof driveStrandedQueuesOnBoot>[0], 'requestDrive'>>;
+type DepOverrides = Partial<Parameters<typeof driveStrandedQueuesOnBoot>[0]>;
 
 function createDeps(overrides: DepOverrides = {}) {
   return {
     listSessionIdsWithPending: vi.fn(async () => [] as string[]),
-    getWorkspacePath: vi.fn(async () => '/ws' as string | null | undefined),
-    logInfo: vi.fn(),
+    failPendingExceptAgentReports: vi.fn(async () => 1),
+    hasPending: vi.fn(async () => false),
+    getWorkspacePath: vi.fn(async () => '/workspace'),
+    requestDrive: vi.fn<(id: string, workspacePath: string) => void>(),
     logWarn: vi.fn(),
+    logInfo: vi.fn(),
     ...overrides,
-    requestDrive: vi.fn<(sessionId: string, workspacePath: string) => void>(),
   };
 }
 
@@ -35,29 +37,30 @@ describe('driveStrandedQueuesOnBoot', () => {
       logInfo: vi.fn(), logWarn: vi.fn(), logError: vi.fn(),
     });
     const attempts: Promise<unknown>[] = [];
-    const deps = createDeps({ listSessionIdsWithPending: vi.fn(async () => ['idle-recipient']) });
-    deps.requestDrive.mockImplementation((id, workspacePath) => { attempts.push(driver.drive(id, workspacePath, 'boot-recovery')); });
+    const deps = createDeps({
+      listSessionIdsWithPending: vi.fn(async () => ['idle-recipient']),
+      failPendingExceptAgentReports: vi.fn(async () => 0),
+      hasPending: vi.fn(async () => pending.length > 0),
+      requestDrive: (id, workspacePath) => { attempts.push(driver.drive(id, workspacePath, 'boot-recovery')); },
+    });
     expect(await driveStrandedQueuesOnBoot(deps)).toBe(1);
     await Promise.all(attempts);
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(pending).toEqual([]);
     driver.dispose();
   });
-  it('drives each stranded session exactly once', async () => {
+  it('quarantines each pre-restart queue instead of executing it', async () => {
     const deps = createDeps({
       listSessionIdsWithPending: vi.fn(async () => ['s1', 's2', 's3']),
-      getWorkspacePath: vi.fn(async (sessionId: string) => `/ws/${sessionId}`),
     });
 
-    const driven = await driveStrandedQueuesOnBoot(deps);
+    const quarantined = await driveStrandedQueuesOnBoot(deps);
 
-    expect(driven).toBe(3);
-    expect(deps.requestDrive).toHaveBeenCalledTimes(3);
-    expect(deps.requestDrive.mock.calls).toEqual([
-      ['s1', '/ws/s1'],
-      ['s2', '/ws/s2'],
-      ['s3', '/ws/s3'],
-    ]);
+    expect(quarantined).toBe(0);
+    expect(deps.requestDrive).not.toHaveBeenCalled();
+    expect(deps.failPendingExceptAgentReports).toHaveBeenNthCalledWith(1, 's1', RESTARTED_PROMPT_ERROR);
+    expect(deps.failPendingExceptAgentReports).toHaveBeenNthCalledWith(2, 's2', RESTARTED_PROMPT_ERROR);
+    expect(deps.failPendingExceptAgentReports).toHaveBeenNthCalledWith(3, 's3', RESTARTED_PROMPT_ERROR);
   });
 
   it('drives nothing when the boot sweep left no pending rows', async () => {
@@ -67,18 +70,20 @@ describe('driveStrandedQueuesOnBoot', () => {
     const deps = createDeps();
 
     expect(await driveStrandedQueuesOnBoot(deps)).toBe(0);
-    expect(deps.requestDrive).not.toHaveBeenCalled();
+    expect(deps.failPendingExceptAgentReports).not.toHaveBeenCalled();
     expect(deps.logInfo).not.toHaveBeenCalled();
   });
 
-  it('skips a session with no workspace path instead of guessing a window', async () => {
+  it('quarantines ordinary prompts before finding a workspace for retained reports', async () => {
+    const order: string[] = [];
     const deps = createDeps({
-      listSessionIdsWithPending: vi.fn(async () => ['orphan', 'ok']),
-      getWorkspacePath: vi.fn(async (sessionId: string) => (sessionId === 'ok' ? '/ws' : null)),
+      listSessionIdsWithPending: vi.fn(async () => ['mixed']),
+      failPendingExceptAgentReports: vi.fn(async () => { order.push('quarantine'); return 1; }),
+      hasPending: vi.fn(async () => true),
+      getWorkspacePath: vi.fn(async () => { order.push('resolve'); return '/workspace'; }),
     });
-
     expect(await driveStrandedQueuesOnBoot(deps)).toBe(1);
-    expect(deps.requestDrive).toHaveBeenCalledExactlyOnceWith('ok', '/ws');
-    expect(deps.logWarn).toHaveBeenCalledOnce();
+    expect(order).toEqual(['quarantine', 'resolve']);
+    expect(deps.requestDrive).toHaveBeenCalledExactlyOnceWith('mixed', '/workspace');
   });
 });

@@ -45,7 +45,15 @@ export const SYNC_RELEVANT_FIELDS = {
    * wiring it cross-device means touching the encrypted client-metadata path,
    * which is a deliberate follow-up rather than a half-wired push.
    */
-  metadataKeys: ['phase', 'tags', 'hostDeviceId'] as const,
+  metadataKeys: [
+    'phase',
+    'tags',
+    'hostDeviceId',
+    'myNotes',
+    'nextAction',
+    'waitingOn',
+    'attentionReasons',
+  ] as const,
 
   /**
    * Subset of `columns` whose changes represent meaningful content activity

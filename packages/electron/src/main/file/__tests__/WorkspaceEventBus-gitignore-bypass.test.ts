@@ -52,6 +52,12 @@ const {
   };
 });
 
+// This suite simulates a macOS watcher and uses its path semantics as well.
+vi.mock('path', async () => {
+  const { posix } = await vi.importActual<typeof import('node:path')>('node:path');
+  return { ...posix, default: posix };
+});
+
 // Mock fs module
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');

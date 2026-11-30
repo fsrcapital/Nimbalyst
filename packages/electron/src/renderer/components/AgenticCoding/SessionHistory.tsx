@@ -15,6 +15,7 @@ import { SessionListItem } from './SessionListItem';
 import { SessionTreeRow, readTreeExpanded, sessionTreeSearchExpandAtom, useVisibleSessionTreeRows, type VisibleSessionTreeRow } from './SessionTree.tsx';
 import { bulkTreeExpand, searchExpandEntries, searchExpandKey, titleSearchMatcher, titleSearchReveal, visibleSessionTreeIds, sessionTreeRootId, rendersAsSessionTree, treeParentIds } from './sessionTreeModel';
 import { resolveSessionArchiveSelection, sessionArchiveSubtreeIds } from './sessionArchiveSelection';
+import { getNeedsAttentionEntries, NeedsAttentionView } from './NeedsAttentionView';
 import { WorkstreamGroup } from './WorkstreamGroup';
 import { BlitzGroup } from './BlitzGroup';
 import { SuperLoopGroup } from './SuperLoopGroup';
@@ -73,10 +74,12 @@ import { SESSION_PHASE_COLUMNS, sessionKanbanTagsAtom, type SessionPhase } from 
 import {
   isWorkstreamParentSession,
   matchesSessionListPhases,
+  matchesSessionListDelegation,
   matchesSessionListTag,
   SESSION_LIST_VIRTUAL_TAGS,
   sessionListHiddenPhasesAtom,
   sessionListTagFilterAtom,
+  showDelegatedSessionsAtom,
   VIRTUAL_TAG_WORKSTREAMS,
   VIRTUAL_TAG_WORKTREE,
 } from '../../store/atoms/sessionListFilter';
@@ -93,6 +96,7 @@ import { WorkspaceSummaryHeader, generateWorkspaceAccentColor } from '../Workspa
 import { errorNotificationService } from '../../services/ErrorNotificationService';
 import { FloatingPortal, useFloatingMenu } from '../../hooks/useFloatingMenu';
 import {
+  mapWorkstreamChildListEntry,
   patchWorkstreamChildPin,
   reconcileSessionPinToggle,
   workstreamChildrenNeedRefresh,
@@ -349,6 +353,8 @@ const SessionHistoryComponent: React.FC = () => {
   const atomLoading = useAtomValue(sessionListLoadingAtom);
   const showArchivedAtom = useAtomValue(showArchivedSessionsAtom);
   const setShowArchivedAtom = useSetAtom(showArchivedSessionsAtom);
+  const showDelegated = useAtomValue(showDelegatedSessionsAtom);
+  const setShowDelegated = useSetAtom(showDelegatedSessionsAtom);
   const refreshSessions = useSetAtom(refreshSessionListAtom);
   const updateSessionStore = useSetAtom(updateSessionStoreAtom);
   const removeSessionFromAtom = useSetAtom(removeSessionFullAtom);
@@ -431,7 +437,14 @@ const SessionHistoryComponent: React.FC = () => {
     return count;
   }, [sessionRegistry, workspacePath, selectedRemoteHost]);
 
-  const [sessions, setSessions] = useState<SessionItem[]>([]); // Filtered sessions to display
+  const [filteredSessions, setSessions] = useState<SessionItem[]>([]);
+  const matchesDelegation = useCallback(
+    (session: Pick<SessionMeta, 'id' | 'createdBySessionId'>) =>
+      matchesSessionListDelegation(session, showDelegated, sessionRegistry),
+    [showDelegated, sessionRegistry],
+  );
+  // Derive visibility after title/content search so toggling preserves search results.
+  const sessions = useMemo(() => filteredSessions.filter(matchesDelegation), [filteredSessions, matchesDelegation]);
   const loading = atomLoading && allSessions.length === 0; // Only show loading on initial load
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -451,6 +464,7 @@ const SessionHistoryComponent: React.FC = () => {
   // One array per selection change, so memoized rows only repaint when it changes.
   const selectedSessionIdList = useMemo(() => [...selectedSessionIds], [selectedSessionIds]);
   const [selectedGroupIds, setSelectedGroupIds] = useState<Set<string>>(new Set()); // Format: "blitz:id", "worktree:id", "workstream:id", "superloop:id"
+  const [showNeedsAttention, setShowNeedsAttention] = useState(false);
   const lastSelectedIdRef = useRef<string | null>(null); // For shift+click range selection
   // Tracks the last searchQuery|tagFilter|mode combination the title-filter effect ran for, so
   // it can tell a real user-driven filter change apart from an unrelated `allSessions` reference
@@ -483,6 +497,20 @@ const SessionHistoryComponent: React.FC = () => {
   const viewMode = useAtomValue(viewModeAtom);
   const setViewMode = useSetAtom(setViewModeAtom);
   const posthog = usePostHog();
+  const needsAttentionEntries = useMemo(
+    () => getNeedsAttentionEntries(sessionRegistry, workspacePath).filter(entry => matchesDelegation(entry.session)),
+    [sessionRegistry, workspacePath, matchesDelegation],
+  );
+  const attentionWorktreeLabels = useMemo(() => {
+    const labels = new Map<string, string>();
+    for (const [worktreeId, worktree] of worktreeCache) {
+      labels.set(
+        worktreeId,
+        worktree.displayName || worktree.name || worktree.branch || `Worktree ${worktreeId.slice(0, 8)}`,
+      );
+    }
+    return labels;
+  }, [worktreeCache]);
 
   // FTS index build dialog state
   const [showIndexDialog, setShowIndexDialog] = useState(false);
@@ -2120,19 +2148,20 @@ const SessionHistoryComponent: React.FC = () => {
     for (const session of sessionRegistry.values()) {
       const rootId = sessionTreeRootId(session.id, sessionRegistry);
       rootOf.set(session.id, rootId);
-      if (rootId === session.id) continue;
+      if (rootId === session.id || !matchesDelegation(session)) continue;
       const members = membersByRoot.get(rootId);
       if (members) members.push(session);
       else membersByRoot.set(rootId, [session]);
     }
     return { rootOf, membersByRoot };
-  }, [sessionRegistry]);
+  }, [sessionRegistry, matchesDelegation]);
 
   // Group worktree sessions by worktreeId and compute worktree timestamps
   const worktreeGroupsData = useMemo(() => {
     const groups = new Map<string, { sessions: SessionItem[]; timestamp: number }>();
     const allowedRoots = new Set(sessions.map(session => session.id));
     for (const session of sessionRegistry.values()) {
+      if (!matchesDelegation(session)) continue;
       if (!allowedRoots.has(sessionTreeIndex.rootOf.get(session.id) ?? session.id)) continue;
       if (!showArchived && session.isArchived) continue;
       if (session.worktreeId) {
@@ -2153,7 +2182,7 @@ const SessionHistoryComponent: React.FC = () => {
     }
 
     return groups;
-  }, [sessions, sortBy, sessionRegistry, sessionTreeIndex, showArchived, getDisplayedOrderTimestamp]);
+  }, [sessions, sortBy, sessionRegistry, sessionTreeIndex, showArchived, getDisplayedOrderTimestamp, matchesDelegation]);
 
   // Get all worktree IDs for batch fetching
   const sortedWorktreeIds = useMemo(() => {
@@ -2636,30 +2665,9 @@ const SessionHistoryComponent: React.FC = () => {
                 return null;
               }
 
-              const children: SessionItem[] = result.children.map((c: any) => ({
-                id: c.id,
-                title: c.title || 'Untitled Session',
-                createdAt: c.createdAt,
-                updatedAt: c.updatedAt,
-                provider: c.provider || 'claude',
-                model: c.model,
-                sessionType: c.sessionType || 'session',
-                mode: c.mode || null,
-                messageCount: c.messageCount || 0,
-                workspaceId: workspacePath,
-                isArchived: c.isArchived || false,
-                isPinned: c.isPinned || false,
-                worktreeId: c.worktreeId || null,
-                parentSessionId: c.parentSessionId || null,
-                childCount: c.childCount || 0,
-                descendantCount: c.descendantCount || 0,
-                createdBySessionId: c.createdBySessionId || null,
-                uncommittedCount: c.uncommittedCount || 0,
-                // Metadata fields for TrackerPanel and kanban
-                ...(c.phase && { phase: c.phase }),
-                ...(c.tags && { tags: c.tags }),
-                ...(c.linkedTrackerItemIds && { linkedTrackerItemIds: c.linkedTrackerItemIds }),
-              }));
+              const children: SessionItem[] = result.children.map((child: unknown) =>
+                mapWorkstreamChildListEntry(child, workspacePath)
+              );
 
               workstreamChildrenFetchedForRef.current.set(`${session.id}|${showArchived}`, session.descendantCount ?? session.childCount ?? 0);
               return { sessionId: session.id, children };
@@ -2884,7 +2892,7 @@ const SessionHistoryComponent: React.FC = () => {
     />
   );
 
-  if (sessions.length === 0 && !hasSearchQuery && !hasTagFilter && !hasPhaseFilter) {
+  if (sessions.length === 0 && !hasSearchQuery && !hasTagFilter && !hasPhaseFilter && !showNeedsAttention && showDelegated) {
     // No sessions at all - show simple empty state without search.
     // When a search or tag filter is active we fall through to the main render so
     // the search input and tag chips stay mounted -- otherwise the user can't
@@ -2954,6 +2962,24 @@ const SessionHistoryComponent: React.FC = () => {
         showAccent={false}
         actions={
           <>
+          <HelpTooltip testId="session-needs-attention-button">
+            <button
+              className={`flex items-center gap-1 px-2 py-1.5 text-[11px] font-semibold rounded border cursor-pointer transition-all duration-150 shrink-0 ${showNeedsAttention ? 'bg-[var(--nim-warning)] border-[var(--nim-warning)] text-black hover:opacity-90' : 'bg-[var(--nim-bg-secondary)] border-[var(--nim-border)] text-[var(--nim-text-muted)] hover:bg-[var(--nim-bg-hover)] hover:border-[var(--nim-warning)] hover:text-[var(--nim-text)]'}`}
+              data-testid="session-needs-attention-button"
+              onClick={() => {
+                setShowNeedsAttention((current) => !current);
+                clearSelection();
+              }}
+              aria-label={showNeedsAttention ? 'Show all sessions' : 'Show sessions needing attention'}
+              title={showNeedsAttention ? 'Show all sessions' : 'Needs Attention'}
+            >
+              <MaterialSymbol icon="notification_important" size={13} />
+              <span>Attention</span>
+              <span className={`min-w-4 rounded-full px-1 text-center text-[10px] tabular-nums ${showNeedsAttention ? 'bg-black/15' : 'bg-[var(--nim-bg-tertiary)] text-[var(--nim-warning)]'}`}>
+                {needsAttentionEntries.length}
+              </span>
+            </button>
+          </HelpTooltip>
           <HelpTooltip testId="session-kanban-button">
             <button
               className={`flex items-center gap-1 px-2 py-1.5 text-[11px] font-semibold rounded border cursor-pointer transition-all duration-150 shrink-0 ${viewMode === 'kanban' ? 'bg-[var(--nim-primary)] border-[var(--nim-primary)] text-white hover:opacity-90' : 'bg-[var(--nim-bg-secondary)] border-[var(--nim-border)] text-[var(--nim-text-muted)] hover:bg-[var(--nim-bg-hover)] hover:border-[var(--nim-primary)] hover:text-[var(--nim-text)]'}`}
@@ -3007,7 +3033,10 @@ const SessionHistoryComponent: React.FC = () => {
           </>
         }
       />
-      <div className="session-history-section-label px-3 py-1.5 text-[11px] font-semibold text-[var(--nim-text-faint)] uppercase tracking-wider border-b border-[var(--nim-border)] bg-[var(--nim-bg-secondary)] shrink-0">Agent Sessions</div>
+      <div className="session-history-section-label px-3 py-1.5 text-[11px] font-semibold text-[var(--nim-text-faint)] uppercase tracking-wider border-b border-[var(--nim-border)] bg-[var(--nim-bg-secondary)] shrink-0">
+        {showNeedsAttention ? 'Needs Attention' : 'Agent Sessions'}
+      </div>
+      {!showNeedsAttention && (
       <div className="session-history-search px-3 py-2 border-b border-[var(--nim-border)] shrink-0 relative z-10">
         <input
           ref={searchInputRef}
@@ -3231,7 +3260,10 @@ const SessionHistoryComponent: React.FC = () => {
           </div>
         )}
       </div>
+      )}
       <div className="session-history-filters flex items-center px-3 py-2 border-b border-[var(--nim-border)] gap-1.5 shrink-0">
+        {!showNeedsAttention && (
+        <>
         <button
           className={`session-history-archive-filter flex items-center justify-center px-1.5 py-1 text-xs rounded border border-[var(--nim-border)] bg-[var(--nim-bg-secondary)] text-[var(--nim-text-faint)] cursor-pointer transition-all duration-150 outline-none hover:bg-[var(--nim-bg-tertiary)] hover:border-[var(--nim-primary)] hover:text-[var(--nim-text)] [&_svg]:block ${showArchived ? 'bg-[var(--nim-primary)] border-[var(--nim-primary)] text-white hover:opacity-90' : ''}`}
           onClick={toggleShowArchived}
@@ -3263,8 +3295,34 @@ const SessionHistoryComponent: React.FC = () => {
         </button>
           </>
         )}
+        </>
+        )}
+        <button
+          type="button"
+          className={`session-history-delegated-filter flex items-center justify-center px-1.5 py-1 text-xs rounded border cursor-pointer transition-all duration-150 outline-none ${showDelegated ? 'bg-[var(--nim-primary)] border-[var(--nim-primary)] text-white hover:opacity-90' : 'border-[var(--nim-border)] bg-[var(--nim-bg-secondary)] text-[var(--nim-text-faint)] hover:bg-[var(--nim-bg-tertiary)] hover:border-[var(--nim-primary)] hover:text-[var(--nim-text)]'}`}
+          onClick={() => {
+            clearSelection();
+            setShowDelegated(value => !value);
+          }}
+          title={showDelegated ? 'Hide AI-delegated sessions' : 'Show AI-delegated sessions'}
+          aria-label={showDelegated ? 'Hide AI-delegated sessions' : 'Show AI-delegated sessions'}
+          aria-pressed={showDelegated}
+          data-testid="session-history-delegated-filter"
+        >
+          <MaterialSymbol icon="account_tree" size={14} />
+        </button>
         {(() => {
-          const hasFilter = searchQuery.trim().length > 0 || tagFilter.tags.length > 0 || hasPhaseFilter;
+          if (showNeedsAttention) {
+            return (
+              <span
+                className="session-history-match-count text-[11px] text-[var(--nim-text-faint)] tabular-nums"
+                data-testid="needs-attention-match-count"
+              >
+                {needsAttentionEntries.length} session{needsAttentionEntries.length === 1 ? '' : 's'} need attention
+              </span>
+            );
+          }
+          const hasFilter = searchQuery.trim().length > 0 || tagFilter.tags.length > 0 || hasPhaseFilter || !showDelegated;
           const visibleCount = sessions.length;
           const totalLabel = `${iosMatchCount} non-archived session${iosMatchCount === 1 ? '' : 's'} in this workspace (matches the iOS project list count)`;
           const title = hasFilter
@@ -3282,6 +3340,7 @@ const SessionHistoryComponent: React.FC = () => {
             </span>
           );
         })()}
+        {!showNeedsAttention && (
         <div className="session-history-sort-dropdown ml-auto relative">
           <button
             className="session-history-sort-button flex items-center justify-center px-1.5 py-1 text-xs rounded border border-[var(--nim-border)] bg-[var(--nim-bg-secondary)] text-[var(--nim-text-muted)] cursor-pointer transition-all duration-150 outline-none hover:bg-[var(--nim-bg-tertiary)] hover:border-[var(--nim-primary)] hover:text-[var(--nim-text)] [&_svg]:block"
@@ -3347,6 +3406,7 @@ const SessionHistoryComponent: React.FC = () => {
             </div>
           )}
         </div>
+        )}
       </div>
       <div
         className="session-history-phase-filters flex flex-wrap items-center px-3 py-1.5 border-b border-[var(--nim-border)] gap-1 shrink-0"
@@ -3408,25 +3468,37 @@ const SessionHistoryComponent: React.FC = () => {
           </div>
         </div>
       )}
-      {/* No scroll-smooth here: Virtuoso corrects scrollTop as rows are measured, and an
-          animated correction reads back mid-flight, which makes the list jump. */}
       <div className="session-history-list nim-scrollbar flex-1 overflow-y-auto overflow-x-hidden py-2" ref={scrollContainerCallbackRef}>
-        {groupKeys.length === 0 && (hasSearchQuery || hasTagFilter || hasPhaseFilter) ? (
-          // No results for the active search/tag/phase filter - offer a clear affordance
+        {showNeedsAttention ? (
+          <NeedsAttentionView
+            entries={needsAttentionEntries}
+            activeSessionId={activeSessionId}
+            worktreeLabels={attentionWorktreeLabels}
+            onSelect={(sessionId) => handleSessionClick(sessionId, {
+              metaKey: false,
+              ctrlKey: false,
+              shiftKey: false,
+            })}
+          />
+        ) : groupKeys.length === 0 && (hasSearchQuery || hasTagFilter || hasPhaseFilter || !showDelegated) ? (
+          // No results for the active search/tag filter - offer a clear affordance
           <div className="session-history-empty flex flex-col items-center justify-center px-4 py-8 text-center text-[var(--nim-text-faint)] text-[13px]">
             <p className="my-1">No matching sessions found</p>
             <p className="session-history-empty-hint my-1 text-xs text-[var(--nim-text-faint)]">
-              {hasSearchQuery && hasTagFilter ? 'Adjust your search or ' : hasSearchQuery ? 'Try a different search term or ' : hasTagFilter ? 'Remove the active tag filter or ' : 'Every session is in a hidden phase -- '}
+              {hasSearchQuery && hasTagFilter ? 'Adjust your search or ' : hasSearchQuery ? 'Try a different search term or ' : hasTagFilter ? 'Remove the active tag filter or ' : !showDelegated ? 'The delegation filter may be hiding sessions. ' : 'Every session is in a hidden phase -- '}
               <button
                 className="session-history-clear-search-link bg-transparent border-none text-[var(--nim-primary)] cursor-pointer underline p-0 text-inherit font-inherit hover:opacity-80"
                 onClick={() => {
                   setSearchQuery('');
                   if (hasTagFilter) setTagFilter({ tags: [] });
-                  if (!hasSearchQuery && !hasTagFilter) setHiddenPhases([]);
+                  if (!hasSearchQuery && !hasTagFilter) {
+                    if (!showDelegated) setShowDelegated(true);
+                    else setHiddenPhases([]);
+                  }
                 }}
                 type="button"
               >
-                {hasSearchQuery && hasTagFilter ? 'clear search and tags' : hasSearchQuery ? 'clear search' : hasTagFilter ? 'clear tag filter' : 'show all phases'}
+                {hasSearchQuery && hasTagFilter ? 'clear search and tags' : hasSearchQuery ? 'clear search' : hasTagFilter ? 'clear tag filter' : !showDelegated ? 'show delegated sessions' : 'show all phases'}
               </button>
             </p>
           </div>
@@ -3675,6 +3747,13 @@ const SessionHistoryComponent: React.FC = () => {
                     branchedAt={session.branchedAt}
                     phase={session.phase}
                     compact={compactRows}
+                    myNotes={session.myNotes}
+                    nextAction={session.nextAction}
+                    waitingOn={session.waitingOn}
+                    attentionReasons={session.attentionReasons}
+                    needsAttention={session.needsAttention}
+                    cacheWarmEnabled={session.cacheWarmEnabled}
+                    cacheWarmNextAt={session.cacheWarmNextAt}
                   />
                 );
               }}

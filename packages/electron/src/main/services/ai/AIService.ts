@@ -1,5 +1,7 @@
 import { reservePromptAnswer } from './PromptAnswerReservation';
 import { sessionInbox } from './sessionInboxService';
+import { signalSessionWebhook } from '../sessionWebhookSignals';
+import { codexQuestionTurns } from './codexQuestionTurns';
 import { resolveProviderApiKey } from './resolveProviderApiKey';
 import { SAVED_CREDENTIAL, withoutProviderConfigCredentials } from '../../../shared/providerCredentials';
 import { getProviderCredentials } from '../credentials/providerCredentials';
@@ -101,6 +103,7 @@ import { hasLiveInteractivePrompt } from '../../mcp/tools/interactivePromptLiven
 import { isCommitProposalInFlight } from '@nimbalyst/runtime/ai/server/commitProposalInFlight';
 import { deferInterruptDuringCommit, deferUserSendNowDuringCommit } from './commitInterruptDeferral';
 import { ensureClaudeCliSession } from './claudeCliLauncherSingleton';
+import { isModelEnabled } from './modelEnablementFilter';
 import {
   resolveProviderWorkflowCatalog,
   type ProviderWorkflowCatalog,
@@ -312,6 +315,42 @@ export class AIService {
     return { id: created.id, prompt: created.prompt, createdAt: created.createdAt };
   }
 
+  public async listRemoteAgentModels(workspacePath: string): Promise<{
+    providers: Array<{
+      id: 'claude-code' | 'openai-codex';
+      label: string;
+      models: Array<{ id: string; label: string }>;
+    }>;
+  }> {
+    const supportedProviders = [
+      { id: 'claude-code' as const, label: 'Claude Agent' },
+      { id: 'openai-codex' as const, label: 'OpenAI Codex' },
+    ];
+    const providerSettings = this.getNormalizedProviderSettings();
+    const projectOverrides = getAIProviderOverrides(workspacePath)?.providers ?? {};
+    const providers = [];
+
+    for (const provider of supportedProviders) {
+      if (!this.isProviderEnabledForWorkspace(provider.id, workspacePath)) continue;
+      const settings = {
+        ...(providerSettings[provider.id] ?? {}),
+        ...(projectOverrides[provider.id] ?? {}),
+        enabled: true,
+      };
+      const apiKey = this.getApiKeyForProvider(provider.id, workspacePath);
+      const models = (await ModelRegistry.getModelsForProvider(provider.id, apiKey))
+        .filter((model) => isModelEnabled(model, settings))
+        .map((model) => ({ id: model.id, label: model.name }));
+      const defaultModel = await ModelRegistry.getDefaultModel(provider.id);
+      if (models.length === 0 && defaultModel) {
+        models.push({ id: defaultModel, label: defaultModel.split(':').slice(1).join(':') });
+      }
+      if (models.length > 0) providers.push({ ...provider, models });
+    }
+
+    return { providers };
+  }
+
   /**
    * Resolves (and, when allowed, opens) the window a queued prompt needs.
    * Shared by the mobile sync path and the queue driver so a prompt from the
@@ -355,6 +394,7 @@ export class AIService {
     try {
       const stateManager = getSessionStateManager();
       if (!shouldForceIdleOnCancel(stateManager.getSessionState(sessionId))) return;
+      signalSessionWebhook(sessionId, 'cancelled');
       await stateManager.interruptSession(sessionId);
     } catch (error) {
       logger.main.error(`[AIService] Failed to clear session state on cancel for ${sessionId}:`, error);
@@ -546,9 +586,11 @@ export class AIService {
       return { success: true, method: 'terminal-ctrl-c' };
     }
 
+    const questionTurn = codexQuestionTurns.current(sessionId);
     await sessionInbox.end(sessionInbox.current(sessionId), false).catch(err => logger.main.error('[AIService] Inbox retirement failed during interruption:', err));
     const provider = ProviderFactory.getProvider(session.provider as AIProviderType, sessionId);
     if (!provider) {
+      await codexQuestionTurns.end(questionTurn).catch(err => logger.main.error('[AIService] Question retirement failed during interruption:', err));
       return { success: false, error: 'No active provider for session' };
     }
 
@@ -568,6 +610,10 @@ export class AIService {
     }
 
     const result = await provider.interruptCurrentTurn();
+    // The provider abort can resolve before its stream reaches finally. Retire
+    // the question turn before returning so a redirect or queued prompt cannot
+    // race that cleanup and mistake the interrupted turn for an active one.
+    await codexQuestionTurns.end(questionTurn).catch(err => logger.main.error('[AIService] Question retirement failed during interruption:', err));
     logger.main.info(`[AIService] Interrupted current turn for session ${sessionId} (method=${result.method})`);
 
     // A session stuck at running/streaming with no turn behind it -- because
@@ -1015,6 +1061,7 @@ export class AIService {
         settledChildErrored = stateManager.getSessionState(settledSessionId)?.status === 'error';
         logger.main.info(`[AIService] ${settledSource}: chain settled for session ${settledSessionId}, ending session`);
         await stateManager.endSession(settledSessionId);
+        signalSessionWebhook(settledSessionId, settledChildErrored ? 'failed' : 'completed');
         this.hooklessWatcher.scheduleStop(settledSessionId, 500);
       },
       onPromptClaimed: ({ sessionId: claimedSessionId, promptId }) => {
@@ -1123,6 +1170,83 @@ export class AIService {
     // NOTE: Message sync is handled automatically by SyncedAgentMessagesStore
 
     return provider;
+  }
+
+  /**
+   * Cancel the active turn for desktop, native mobile, or the private web app.
+   * Keeping this in AIService makes the web gateway reuse the same provider,
+   * queued-prompt, analytics, and stuck-state cleanup as the desktop button.
+   */
+  public async cancelSessionRequest(
+    sessionId: string,
+    chunksReceived = 0,
+  ): Promise<{ success: boolean; error?: string }> {
+    if (!sessionId) {
+      throw new Error('Session ID is required to cancel request');
+    }
+
+    const { AISessionsRepository } = await import('@nimbalyst/runtime/storage/repositories/AISessionsRepository');
+    const session = await AISessionsRepository.get(sessionId);
+    if (!session) {
+      console.warn(`[AIService] Cancel failed - session not found: ${sessionId}`);
+      return { success: false, error: 'Session not found' };
+    }
+
+    if (shouldForceIdleOnCancel(getSessionStateManager().getSessionState(sessionId))) signalSessionWebhook(sessionId, 'cancelled');
+
+    if (session.provider === 'claude-code-cli') {
+      const terminalManager = getTerminalSessionManager();
+      if (!terminalManager.isTerminalActive(sessionId)) {
+        console.warn(`[AIService] Cancel failed - no active claude-code-cli terminal for session: ${sessionId}`);
+        return { success: false, error: 'No active terminal for session' };
+      }
+
+      await terminalManager.interruptClaudeCliTurn(sessionId);
+      this.analytics.sendEvent('ai_stream_interrupted', {
+        provider: 'claude-code-cli',
+        chunksReceived,
+        reason: 'user_cancel',
+      });
+      this.analytics.sendEvent('cancel_ai_request', { provider: 'claude-code-cli' });
+      await this.forceSessionIdleOnCancel(sessionId);
+      return { success: true };
+    }
+
+    const provider = ProviderFactory.getProvider(session.provider as AIProviderType, sessionId);
+    if (provider) {
+      const providerType = (provider as any).providerType || 'unknown';
+      this.analytics.sendEvent('ai_stream_interrupted', {
+        provider: providerType,
+        chunksReceived,
+        reason: 'user_cancel',
+      });
+
+      this.sessionsProcessingQueue.delete(sessionId);
+      try {
+        const { getQueuedPromptsStore } = await import('../RepositoryManager');
+        const queueStore = getQueuedPromptsStore();
+        const { completed, failed, rolledBack } = await queueStore.sweepExecutingForSession(sessionId);
+        if (completed > 0 || failed > 0 || rolledBack > 0) {
+          logger.main.info(
+            `[AIService] cancelRequest: swept session ${sessionId} -- ${completed} answered marked completed, ${failed} delivered-but-unanswered marked failed, ${rolledBack} undelivered rolled back`,
+          );
+          await this.publishQueueStateToSync(sessionId);
+        }
+      } catch (sweepErr) {
+        logger.main.error('[AIService] cancelRequest: sweepExecutingForSession failed:', sweepErr);
+      }
+
+      signalSessionWebhook(sessionId, 'cancelled');
+      await provider.interruptCurrentTurn();
+      this.analytics.sendEvent('cancel_ai_request', { provider: providerType });
+      await this.forceSessionIdleOnCancel(sessionId);
+      return { success: true };
+    }
+
+    console.warn(`[AIService] Cancel: no active provider for session ${sessionId} - clearing stale running state`);
+    signalSessionWebhook(sessionId, 'cancelled');
+    await this.forceSessionIdleOnCancel(sessionId);
+    return { success: true };
   }
 
   private getProviderWorkflowCatalog(request: {

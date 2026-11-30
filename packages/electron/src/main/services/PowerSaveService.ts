@@ -16,8 +16,10 @@ import { logger } from '../utils/logger';
 export type PreventSleepMode = 'off' | 'always' | 'pluggedIn';
 
 let blockerId: number | null = null;
-let currentMode: PreventSleepMode = 'off';
+let syncMode: PreventSleepMode = 'off';
 let syncConnected = false;
+let webAppMode: PreventSleepMode = 'off';
+let webAppEnabled = false;
 let batteryListenersRegistered = false;
 let disconnectGraceTimer: NodeJS.Timeout | null = null;
 
@@ -29,7 +31,7 @@ const DISCONNECT_GRACE_MS = 5 * 60_000;
  * Call this when the user changes the setting or when sync connects/disconnects.
  */
 export function setSleepPreventionMode(mode: PreventSleepMode): void {
-  currentMode = mode;
+  syncMode = mode;
   registerBatteryListeners();
   reconcile();
 }
@@ -39,6 +41,14 @@ export function setSleepPreventionMode(mode: PreventSleepMode): void {
  */
 export function setSyncConnected(connected: boolean): void {
   syncConnected = connected;
+  reconcile();
+}
+
+/** Configure sleep prevention for the direct Web App gateway. */
+export function setWebAppSleepPrevention(enabled: boolean, mode: PreventSleepMode): void {
+  webAppEnabled = enabled;
+  webAppMode = mode;
+  registerBatteryListeners();
   reconcile();
 }
 
@@ -53,7 +63,7 @@ export function isPreventingSleep(): boolean {
  * Returns the current sleep prevention mode.
  */
 export function getSleepPreventionMode(): PreventSleepMode {
-  return currentMode;
+  return syncMode;
 }
 
 /**
@@ -62,8 +72,10 @@ export function getSleepPreventionMode(): PreventSleepMode {
 export function shutdownSleepPrevention(): void {
   cancelDisconnectGrace();
   stopBlocker();
-  currentMode = 'off';
+  syncMode = 'off';
   syncConnected = false;
+  webAppMode = 'off';
+  webAppEnabled = false;
 }
 
 // -- Legacy API for backward compat during migration --
@@ -80,13 +92,28 @@ export function stopPreventingSleep(): void {
 
 // -- Internal --
 
-function modeWantsBlocking(): boolean {
-  if (currentMode === 'off') return false;
-  if (currentMode === 'always') return true;
-  if (currentMode === 'pluggedIn') {
-    return !powerMonitor.isOnBatteryPower();
-  }
-  return false;
+function shouldBeBlocking(connected = syncConnected): boolean {
+  return shouldPreventSleep({
+    syncConnected: connected,
+    syncMode,
+    webAppEnabled,
+    webAppMode,
+    onBattery: powerMonitor.isOnBatteryPower(),
+  });
+}
+
+export function shouldPreventSleep(state: {
+  syncConnected: boolean;
+  syncMode: PreventSleepMode;
+  webAppEnabled: boolean;
+  webAppMode: PreventSleepMode;
+  onBattery: boolean;
+}): boolean {
+  const sourceBlocks = (active: boolean, mode: PreventSleepMode) => active && (
+    mode === 'always' || (mode === 'pluggedIn' && !state.onBattery)
+  );
+  return sourceBlocks(state.syncConnected, state.syncMode)
+    || sourceBlocks(state.webAppEnabled, state.webAppMode);
 }
 
 function cancelDisconnectGrace(): void {
@@ -96,15 +123,15 @@ function cancelDisconnectGrace(): void {
 }
 
 function reconcile(): void {
-  if (!modeWantsBlocking()) {
+  if (shouldBeBlocking()) {
     cancelDisconnectGrace();
-    stopBlocker();
+    if (!isPreventingSleep()) startBlocker();
     return;
   }
 
-  if (syncConnected) {
+  if (!shouldBeBlocking(true)) {
     cancelDisconnectGrace();
-    if (!isPreventingSleep()) startBlocker();
+    stopBlocker();
     return;
   }
 
@@ -116,7 +143,7 @@ function reconcile(): void {
   if (isPreventingSleep() && !disconnectGraceTimer) {
     disconnectGraceTimer = setTimeout(() => {
       disconnectGraceTimer = null;
-      if (!syncConnected) stopBlocker();
+      if (!shouldBeBlocking()) stopBlocker();
     }, DISCONNECT_GRACE_MS);
     disconnectGraceTimer.unref?.();
   }
@@ -127,7 +154,7 @@ function startBlocker(): void {
     return;
   }
   blockerId = powerSaveBlocker.start('prevent-app-suspension');
-  logger.main.info(`(POWER) Started sleep prevention (blocker id: ${blockerId}, mode: ${currentMode})`);
+  logger.main.info(`(POWER) Started sleep prevention (blocker id: ${blockerId})`);
 }
 
 function stopBlocker(): void {

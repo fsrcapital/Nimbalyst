@@ -15,8 +15,7 @@ import {
  * #1408: scoped secret keys look like `nimbalyst:<extensionId>:<key>`. The old
  * sanitiser kept the colons, and on NTFS `a:b:c` is Alternate Data Stream
  * syntax, so every write failed with ENOENT and every read silently looked
- * like "no secret stored". No Windows machine is available to us, so these
- * filename properties are the gate.
+ * like "no secret stored".
  */
 describe('secretFileName', () => {
   const scoped = (key: string) => `nimbalyst:com_example_ext:${key}`;
@@ -78,7 +77,9 @@ describe('legacySecretFileName', () => {
 });
 
 describe('secret file storage', () => {
-  const KEY = 'nimbalyst:com_example_ext:apiKey';
+  // The exact old scoped name is checked above. Use a representable legacy
+  // filename for filesystem migration tests on Windows.
+  const KEY = process.platform === 'win32' ? 'nimbalyst_com_example_ext_apiKey' : 'nimbalyst:com_example_ext:apiKey';
   const plain = (data: Buffer) => data.toString('utf8');
   let dir: string;
 
@@ -94,8 +95,9 @@ describe('secret file storage', () => {
     writeFileSync(join(dir, legacySecretFileName(KEY)), value, 'utf8');
 
   it('round-trips a secret through the current scheme', () => {
-    writeSecretFile(dir, KEY, 'sk-live');
-    expect(readSecretFile(dir, KEY, plain)).toBe('sk-live');
+    const scopedKey = 'nimbalyst:com_example_ext:apiKey';
+    writeSecretFile(dir, scopedKey, 'sk-live');
+    expect(readSecretFile(dir, scopedKey, plain)).toBe('sk-live');
   });
 
   it('returns null when no secret is stored', () => {

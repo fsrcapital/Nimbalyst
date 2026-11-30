@@ -100,7 +100,7 @@ it('refuses an unrelated repository sitting at a stale worktree registration, at
   git(sibling, ['init', '-q']);
   assertGitSandbox(sibling, scratch);
   writeFileSync(join(sibling, 'shared.txt'), 'unrelated\n');
-  expect(git(main, ['worktree', 'list', '--porcelain'])).toContain(`worktree ${sibling}`);
+  expect(git(main, ['worktree', 'list', '--porcelain'])).toContain(`worktree ${sibling.replaceAll('\\', '/')}`);
 
   await expect(resolveGitCommitProposalTarget('session', main, ['shared.txt'], sibling)).rejects.toThrow('not a registered git worktree');
   await expect(revalidateProposalWorktree('session', sibling)).rejects.toThrow('not a registered git worktree');

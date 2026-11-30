@@ -28,12 +28,15 @@
  * between the two (`dip = cssPx * zoomFactor`); callers always pass CSS pixels.
  */
 
-import { WebContentsView, BrowserWindow, session as electronSession } from 'electron';
+import { WebContentsView, BrowserWindow, session as electronSession, type WebContents } from 'electron';
 import { EventEmitter } from 'events';
 import { logger } from '../utils/logger';
 import { ensureNimPreviewProtocolForSession } from '../protocols/nimPreviewProtocol';
 import { PAGE_INFO_SCRIPT } from './browserPageInfoScript';
 import { installMicrophoneGate } from '../mediaPermissionGate';
+import { BrowserHttpAuth } from './BrowserHttpAuth';
+import { WindowsBrowserCredentials } from './WindowsBrowserCredentials';
+import type { BrowserHttpAuthCredentials, BrowserLoginOptions } from '../../shared/browserHttpAuth';
 
 export interface BrowserSessionInitOptions {
   /** Stable session id chosen by the caller. */
@@ -121,6 +124,8 @@ interface SessionEntry {
   parkedIn: BrowserWindow | null;
   /** `Date.now()` of the last operation on this session; drives idle reaping. */
   lastUsedAt: number;
+  cancelHttpAuth?: () => void;
+  authOwner?: WebContents;
 }
 
 /** Minimal shape the idle reaper needs; keeps the decision unit-testable. */
@@ -307,6 +312,7 @@ async function sendCdpInput(dbg: Electron.Debugger, method: string, events: CdpP
 }
 
 export class BrowserSessionService extends EventEmitter {
+  private readonly httpAuth = new BrowserHttpAuth(process.platform === 'win32' ? new WindowsBrowserCredentials() : undefined);
   private static instance: BrowserSessionService | null = null;
 
   private sessions = new Map<string, SessionEntry>();
@@ -367,6 +373,10 @@ export class BrowserSessionService extends EventEmitter {
   public getState(sessionId: string): BrowserNavigationState | null {
     const entry = this.sessions.get(sessionId);
     return entry ? { ...entry.state } : null;
+  }
+
+  public respondToHttpAuth(requestId: string, senderId: number, credentials: BrowserHttpAuthCredentials | null, options?: BrowserLoginOptions): Promise<boolean> {
+    return this.httpAuth.submit(requestId, senderId, credentials, options);
   }
 
   public createSession(opts: BrowserSessionInitOptions): BrowserNavigationState {
@@ -436,6 +446,12 @@ export class BrowserSessionService extends EventEmitter {
     this.sessions.set(opts.sessionId, entry);
 
     this.wireWebContentsEvents(entry);
+    if (!headless) {
+      entry.cancelHttpAuth = this.httpAuth.bind(view.webContents, () => {
+        const owner = entry.authOwner;
+        return owner && !owner.isDestroyed() ? owner : null;
+      });
+    }
 
     if (headless) {
       // Host headless views in a shared hidden BrowserWindow so layout,
@@ -466,6 +482,7 @@ export class BrowserSessionService extends EventEmitter {
   public destroySession(sessionId: string): void {
     const entry = this.sessions.get(sessionId);
     if (!entry) return;
+    entry.cancelHttpAuth?.();
 
     const wasParked = entry.parkedIn !== null;
     this.releaseParking(entry);
@@ -539,10 +556,13 @@ export class BrowserSessionService extends EventEmitter {
     if (!entry.parkedIn) {
       hostWindow.contentView.addChildView(entry.view);
     }
+    if (entry.authOwner && entry.authOwner !== hostWindow.webContents) entry.cancelHttpAuth?.();
+    entry.authOwner = hostWindow.webContents;
     entry.hostWindow = hostWindow;
     this.installWindowCloseListener(hostWindow, sessionId);
 
     this.setBounds(sessionId, bounds);
+    this.httpAuth.showPending(entry.view.webContents);
   }
 
   public detachFromWindow(sessionId: string): void {
@@ -550,6 +570,8 @@ export class BrowserSessionService extends EventEmitter {
     if (!entry || !entry.hostWindow) return;
     const wasParked = entry.parkedIn !== null;
     this.releaseParking(entry);
+    // A modal temporarily detaches the native surface. Keep its authentication
+    // owner until another window takes over, the view closes, or it navigates.
     if (!entry.hostWindow.isDestroyed()) {
       if (!wasParked) {
         try {

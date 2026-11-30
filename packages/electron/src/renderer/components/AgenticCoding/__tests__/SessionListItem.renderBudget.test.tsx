@@ -19,7 +19,7 @@ import { measureRenders } from '../../../devtools/renderBudget';
 
 import React from 'react';
 import { Provider, createStore } from 'jotai';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionListItem } from '../SessionListItem';
@@ -63,6 +63,35 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('session list render budget', () => {
+  it('updates the keepalive indicator when only its policy changes', () => {
+    const at = 1_700_000_000_000;
+    const row = (enabled: boolean, nextAt?: number) => (
+      <SessionListItem
+        id="keepalive"
+        title="Keepalive session"
+        createdAt={at}
+        updatedAt={at}
+        isActive={false}
+        onClick={() => {}}
+        cacheWarmEnabled={enabled}
+        cacheWarmNextAt={nextAt}
+      />
+    );
+    const { rerender } = render(row(false));
+    const indicator = () => screen.getByRole('img', { name: 'Keep Warm Enabled' });
+
+    const firstRefresh = at + 50 * 60 * 1000;
+    rerender(row(true, firstRefresh));
+    const firstTitle = indicator().title;
+    expect(firstTitle).toContain('Next refresh around');
+
+    rerender(row(true, firstRefresh + 50 * 60 * 1000));
+    expect(indicator().title).not.toBe(firstTitle);
+
+    rerender(row(false));
+    expect(screen.queryByRole('img', { name: 'Keep Warm Enabled' })).toBeNull();
+  });
+
   it('repaints one row when one session streams, not the list', async () => {
     const store = createStore();
     render(<Provider store={store}><SessionList /></Provider>);

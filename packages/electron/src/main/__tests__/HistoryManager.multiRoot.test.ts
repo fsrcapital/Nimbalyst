@@ -53,8 +53,8 @@ import { HistoryManager } from '../HistoryManager';
 
 const SCHEMA_DIR = path.resolve(__dirname, '..', 'database', 'sqlite', 'schemas');
 
-const PRIMARY = '/proj/primary';
-const ATTACHED = '/elsewhere/attached-repo';
+const PRIMARY = path.resolve('/proj/primary');
+const ATTACHED = path.resolve('/elsewhere/attached-repo');
 const SESSION = 'session-1';
 
 describe('HistoryManager across multiple workspace roots', () => {
@@ -93,11 +93,11 @@ describe('HistoryManager across multiple workspace roots', () => {
     roots.mockImplementation((w) => (w === PRIMARY ? [PRIMARY, ATTACHED] : [w]));
     history = new HistoryManager();
 
-    await seedPending(`${PRIMARY}/src/a.ts`);
-    await seedPending(`${ATTACHED}/src/b.ts`);
+    await seedPending(path.join(PRIMARY, 'src/a.ts'));
+    await seedPending(path.join(ATTACHED, 'src/b.ts'));
     // A third root the workspace does NOT span, to prove the predicate is
     // scoped rather than simply matching everything.
-    await seedPending('/unrelated/c.ts');
+    await seedPending(path.resolve('/unrelated/c.ts'));
   });
 
   afterEach(async () => {
@@ -113,18 +113,18 @@ describe('HistoryManager across multiple workspace roots', () => {
 
   it('lists a session pending file under an attached folder', async () => {
     const files = await history.getPendingFilesForSession(PRIMARY, SESSION);
-    expect(files.sort()).toEqual([`${ATTACHED}/src/b.ts`, `${PRIMARY}/src/a.ts`]);
+    expect(files.sort()).toEqual([path.join(ATTACHED, 'src/b.ts'), path.join(PRIMARY, 'src/a.ts')]);
   });
 
   it('clears pending tags under an attached folder and leaves other roots alone', async () => {
     const { count, clearedFiles } = await history.clearAllPending(PRIMARY);
     expect(count).toBe(2);
-    expect(clearedFiles.sort()).toEqual([`${ATTACHED}/src/b.ts`, `${PRIMARY}/src/a.ts`]);
+    expect(clearedFiles.sort()).toEqual([path.join(ATTACHED, 'src/b.ts'), path.join(PRIMARY, 'src/a.ts')]);
 
     const { rows } = await sqlite.query<{ file_path: string }>(
       `SELECT file_path FROM document_history WHERE metadata->>'status' = 'pending-review'`,
     );
-    expect(rows.map((r) => r.file_path)).toEqual(['/unrelated/c.ts']);
+    expect(rows.map((r) => r.file_path)).toEqual([path.resolve('/unrelated/c.ts')]);
   });
 
   it('still scopes to a single path when the workspace has no attached folders', async () => {
@@ -132,6 +132,6 @@ describe('HistoryManager across multiple workspace roots', () => {
     // key -- it must keep behaving as a plain prefix match.
     const { count, clearedFiles } = await history.clearAllPending(ATTACHED);
     expect(count).toBe(1);
-    expect(clearedFiles).toEqual([`${ATTACHED}/src/b.ts`]);
+    expect(clearedFiles).toEqual([path.join(ATTACHED, 'src/b.ts')]);
   });
 });

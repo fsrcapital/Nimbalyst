@@ -40,5 +40,17 @@ export function sessionListMetadata(
     ...(s.createdBySessionId !== undefined && {
       createdBySessionId: s.createdBySessionId,
     }),
+    ...(typeof s.cacheWarmEnabled === 'boolean' && { cacheWarmEnabled: s.cacheWarmEnabled }),
+    ...(typeof s.cacheWarmNextAt === 'number' && { cacheWarmNextAt: s.cacheWarmNextAt }),
+    ...(typeof s.cacheWarmLastAt === 'number' && { cacheWarmLastAt: s.cacheWarmLastAt }),
+    ...((s.cacheWarmLastStatus === 'success' || s.cacheWarmLastStatus === 'failed') && {
+      cacheWarmLastStatus: s.cacheWarmLastStatus,
+    }),
+    ...(typeof s.activeSubagentCount === 'number' && { activeSubagentCount: s.activeSubagentCount }),
+    ...(typeof s.myNotes === 'string' && { myNotes: s.myNotes }),
+    ...(typeof s.nextAction === 'string' && { nextAction: s.nextAction }),
+    ...(typeof s.waitingOn === 'string' && { waitingOn: s.waitingOn }),
+    ...(Array.isArray(s.attentionReasons) && { attentionReasons: s.attentionReasons }),
+    ...(typeof s.needsAttention === 'boolean' && { needsAttention: s.needsAttention }),
   };
 }

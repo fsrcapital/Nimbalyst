@@ -27,6 +27,10 @@ import { captureTranscriptMessages, preserveTranscriptMessageIdentity, reconcile
 import { sessionLaunchCountsAtom } from './sessionLaunchCounts';
 import { sessionListMetadata } from './sessionListMetadata';
 import { isWorkstreamContainer } from './sessionListFilter';
+
+export function mapSessionListEntryToMeta(s: any, workspacePath: string): SessionMeta {
+  return sessionListMetadata(s, workspacePath);
+}
 import { workstreamStateAtom, setWorkstreamActiveChildAtom } from './workstreamState';
 import { clearSessionUnreadAtom } from './sessionActivity';
 import { aiInputHistoryAtom } from './aiInputUndo';
@@ -918,6 +922,15 @@ export const sessionListTitleAtom = atomFamily((sessionId: string) =>
 );
 
 /**
+ * Current normalized list metadata for one session.
+ * Nested rows keep structural membership in a local cache, but mutable fields
+ * such as workflow and cache-warming state remain authoritative here.
+ */
+export const sessionListMetaAtom = atomFamily((sessionId: string) =>
+  atom((get) => get(sessionRegistryAtom).get(sessionId))
+);
+
+/**
  * Derived: Session provider from sessionData.
  * For use in tabs and lists where the provider icon is needed.
  * Falls back to sessionRegistryAtom when sessionStoreAtom hasn't been loaded yet.
@@ -995,6 +1008,26 @@ export const sessionCurrentTeammatesAtom = atomFamily((sessionId: string) =>
   atom((get) => {
     const raw = get(sessionStoreAtom(sessionId))?.metadata?.currentTeammates;
     return Array.isArray(raw) ? raw as Array<{ agentId: string; status: 'running' | 'completed' | 'errored' | 'idle' }> : undefined;
+  })
+);
+
+/**
+ * Number of delegated agents currently executing for a session.
+ *
+ * Loaded session metadata is the live source. The registry value is the
+ * persisted fallback for sessions that are not open in a tab.
+ */
+export const sessionActiveSubagentCountAtom = atomFamily((sessionId: string) =>
+  atom((get) => {
+    const metadata = get(sessionStoreAtom(sessionId))?.metadata;
+    const activeTasks = Array.isArray(metadata?.currentTasks)
+      ? metadata.currentTasks.filter((task: any) => task?.status === 'running').length
+      : 0;
+    const activeTeammates = Array.isArray(metadata?.currentTeammates)
+      ? metadata.currentTeammates.filter((teammate: any) => teammate?.status === 'running').length
+      : 0;
+    const liveCount = Math.max(activeTasks, activeTeammates);
+    return liveCount || get(sessionRegistryAtom).get(sessionId)?.activeSubagentCount || 0;
   })
 );
 

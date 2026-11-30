@@ -1,3 +1,4 @@
+import { aesGcmDecrypt, aesGcmEncrypt } from './aesGcm';
 /**
  * ProjectSyncProvider
  *
@@ -37,7 +38,6 @@ import { appendSyncClientParams } from './syncClientInfo';
 import { UnconfirmedPushes, type PushedFileRef } from './projectSyncPushConfirmations';
 import { planProjectSyncPushBatches, projectSyncPushEntryBytes, type ProjectSyncPushFile } from './projectSyncPushBatches';
 import type { PersonalJwt, PersonalMemberId } from '../auth/jwtScopes';
-import { aesGcmDecrypt, aesGcmEncrypt } from './aesGcm';
 
 
 export interface ProjectSyncConfig {

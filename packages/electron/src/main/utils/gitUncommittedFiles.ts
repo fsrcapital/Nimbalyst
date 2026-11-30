@@ -1,3 +1,4 @@
+import { createGit } from '../services/gitClient';
 import path from 'path';
 import { existsSync } from 'fs';
 import { simpleGitReadOnly } from '../services/gitReadOnly';

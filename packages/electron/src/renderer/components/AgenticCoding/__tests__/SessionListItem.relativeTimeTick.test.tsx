@@ -14,6 +14,8 @@ vi.mock('jotai', async (importOriginal) => ({
 vi.mock('@nimbalyst/runtime', () => ({ MaterialSymbol: () => null, ProviderIcon: () => null }));
 vi.mock('../../../store', () => ({
   sessionOrChildProcessingAtom: () => ({}),
+  sessionProcessingAtom: () => ({}),
+  sessionActiveSubagentCountAtom: () => ({}),
   sessionUnreadAtom: () => ({}),
   sessionPendingPromptAtom: () => ({}),
   sessionHasPendingInteractivePromptAtom: () => ({}),
@@ -27,6 +29,7 @@ vi.mock('../../../store/atoms/sessions', () => ({ pendingSessionRenameAtom: {}, 
 vi.mock('../../../store/atoms/teamInbox', () => ({ sessionAgentWakePendingAtom: () => ({}) }));
 vi.mock('../SessionContextMenu', () => ({ SessionContextMenu: () => null }));
 vi.mock('../SessionContextUsageBar', () => ({ SessionContextUsageBar: () => null }));
+vi.mock('../SessionWorkflowPopover', () => ({ SessionWorkflowPopover: () => null }));
 
 import { SessionListItem } from '../SessionListItem';
 import { SessionRelativeTime } from '../SessionRelativeTime';

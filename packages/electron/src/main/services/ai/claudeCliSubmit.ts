@@ -28,6 +28,12 @@ const SUBMIT_TERMINATOR = '\r';
 export const SUBMIT_WRITE_GAP_MS = 25;
 /** Upper bound on the scaled gap, so a huge paste can't stall submission. */
 export const SUBMIT_WRITE_GAP_MAX_MS = 1000;
+/** Slash commands must arrive as keystrokes or Claude's TUI treats Enter as pasted text. */
+export const TUI_KEYSTROKE_GAP_MS = 5;
+/** Let Claude's autocomplete/paste state settle before sending the real Enter key. */
+export const TUI_SUBMIT_SETTLE_MS = 100;
+/** Give Claude time to resolve image input and start a turn before retrying Enter. */
+export const IMAGE_SUBMIT_RECHECK_MS = 750;
 
 /**
  * Bracketed-paste markers. A single large `pty.write` is fragmented by the OS
@@ -87,6 +93,7 @@ export interface SubmitClaudeCliPromptDeps {
     hasDocumentContext: boolean;
   }) => void;
   delay: (ms: number) => Promise<void>;
+  readTurnState?: (sessionId: string) => Promise<'running' | 'idle' | 'waiting_for_input' | null>;
 }
 
 /**
@@ -113,8 +120,20 @@ export async function submitClaudeCliPrompt(
     deps.writeToTerminal(input.sessionId, prompt[0]);
     await deps.delay(SUBMIT_WRITE_GAP_MS);
     if (prompt.length > 1) {
-      deps.writeToTerminal(input.sessionId, prompt.slice(1));
-      await deps.delay(SUBMIT_WRITE_GAP_MS);
+      if (prompt.startsWith('/')) {
+        // Claude Code distinguishes typed input from pasted input by arrival
+        // cadence. Sending the remainder in one PTY write makes the following
+        // CR part of that paste on Windows/ConPTY, so it inserts a newline
+        // instead of submitting. Mirror xterm's physical-key path one character
+        // at a time for slash commands.
+        for (const character of prompt.slice(1)) {
+          deps.writeToTerminal(input.sessionId, character);
+          await deps.delay(TUI_KEYSTROKE_GAP_MS);
+        }
+      } else {
+        deps.writeToTerminal(input.sessionId, prompt.slice(1));
+        await deps.delay(SUBMIT_WRITE_GAP_MS);
+      }
     }
     // NIM-851: writing `/` first opens the claude TUI's slash-command
     // autocomplete menu, and that menu (a) fuzzy-matches command DESCRIPTIONS
@@ -126,13 +145,16 @@ export async function submitClaudeCliPrompt(
     // incident: typed `/implement`, ran `/investigate` with empty args). Type a
     // trailing space first: it ends the command token and dismisses the menu
     // (verified on claude 2.1.177), so Enter submits the literal command.
-    // Commands WITH args already closed the menu via their separating space;
-    // bare `/` and `#` memory mode are different UIs and left untouched.
-    const isBareSlashCommand =
-      prompt.startsWith('/') && prompt.length > 1 && !/\s/.test(prompt);
-    if (isBareSlashCommand) {
+    // Do this for commands WITH args too. Their separating space closes the
+    // autocomplete menu, but the rest of the line arrives as one PTY write;
+    // without a final standalone keystroke, Claude can treat the following CR
+    // as a pasted newline and leave the command waiting in the raw terminal.
+    // A trailing space is semantically inert and gives the TUI a clean input
+    // boundary before Enter. Bare `/` and `#` memory mode remain untouched.
+    const isSlashCommand = prompt.startsWith('/') && prompt.length > 1;
+    if (isSlashCommand) {
       deps.writeToTerminal(input.sessionId, ' ');
-      await deps.delay(SUBMIT_WRITE_GAP_MS);
+      await deps.delay(TUI_SUBMIT_SETTLE_MS);
     }
     deps.writeToTerminal(input.sessionId, SUBMIT_TERMINATOR);
   } else {
@@ -153,7 +175,24 @@ export async function submitClaudeCliPrompt(
       BRACKETED_PASTE_START + ptyText + BRACKETED_PASTE_END,
     );
     await deps.delay(submitWriteGapMs(Buffer.byteLength(ptyText, 'utf8')));
+    if (attachments.length > 0) {
+      // On Windows the TUI can consume the first Enter after an image path as
+      // part of its paste/attachment handling. A separate typed space closes
+      // that state before the actual submit, as with slash commands above.
+      deps.writeToTerminal(input.sessionId, ' ');
+      await deps.delay(TUI_SUBMIT_SETTLE_MS);
+    }
     deps.writeToTerminal(input.sessionId, SUBMIT_TERMINATOR);
+    if (attachments.length > 0 && deps.readTurnState) {
+      // Claude's image parser may consume Enter to accept the image while
+      // leaving the complete prompt in its input box. Retry only while the
+      // live CLI still reports idle, so an active turn is never interrupted.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await deps.delay(IMAGE_SUBMIT_RECHECK_MS);
+        if (await deps.readTurnState(input.sessionId) !== 'idle') break;
+        deps.writeToTerminal(input.sessionId, SUBMIT_TERMINATOR);
+      }
+    }
   }
 
   // Log the CLEAN typed prompt (+ attachment chips), NOT the path-augmented PTY

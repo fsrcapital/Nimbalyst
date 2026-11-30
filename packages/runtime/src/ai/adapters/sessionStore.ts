@@ -1,5 +1,6 @@
 import type { AgentRole, SessionData, SessionMode, SessionType, TranscriptViewMessage } from '../server/types';
 import type { SessionContextUsage } from '../sessionContextUsage';
+import type { SessionAttentionReason } from '../sessionWorkflow';
 
 // Type aliases for compatibility
 export type ChatMessage = TranscriptViewMessage;
@@ -52,6 +53,8 @@ export interface SessionMeta {
    * their only child in the sidebar; marked ones always show.
    */
   userWorkstream?: boolean;
+  /** Number of delegated agents currently running, derived from persisted provider metadata. */
+  activeSubagentCount?: number;
   // Kanban board phase and tags (from metadata JSONB)
   phase?: string;
   tags?: string[];
@@ -59,6 +62,16 @@ export interface SessionMeta {
   linkedTrackerItemIds?: string[];
   /** Last persisted context-window fill (metadata.tokenUsage.currentContext). */
   contextUsage?: SessionContextUsage;
+  // Human workflow fields (from metadata JSONB)
+  myNotes?: string;
+  nextAction?: string;
+  waitingOn?: string;
+  attentionReasons?: SessionAttentionReason[];
+  needsAttention?: boolean;
+  cacheWarmEnabled?: boolean;
+  cacheWarmNextAt?: number;
+  cacheWarmLastAt?: number;
+  cacheWarmLastStatus?: 'success' | 'failed';
   // Branch tracking - SEPARATE from hierarchical parentSessionId
   branchedFromSessionId?: string;
   branchPointMessageId?: number;

@@ -22,7 +22,7 @@ vi.mock('electron', async () => ({
 vi.mock('../ai/sessionHostAttribution', () => ({ getLocalHostDeviceId: () => 'desktop' }));
 vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({ AISessionsRepository: { get: vi.fn(), getStore: vi.fn(), updateMetadata: vi.fn() } }));
 import { SQLiteDatabase } from '../../database/sqlite/SQLiteDatabase';
-import { createPGLiteSessionStore } from '../PGLiteSessionStore';
+import { buildSyncedMetadataProjectionSql, createPGLiteSessionStore } from '../PGLiteSessionStore';
 import { createSQLiteStoreAdapter } from '../../database/sqlite/SQLiteStoreAdapter';
 import { projectSessionList } from '../../ipc/sessionListProjection';
 import { sessionListMetadata } from '../../../renderer/store/atoms/sessionListMetadata';
@@ -268,17 +268,29 @@ it('carries the persisted context fill from list and search through both list pr
     [id, title, JSON.stringify(metadata)],
   );
   await insert('filled', 'Context bar filled', {
+    myNotes: 'Keep this task in view',
+    cacheWarmEnabled: true,
+    currentTasks: [{ status: 'running', details: 'x'.repeat(1000) }, { status: 'running' }, { status: 'done' }, 'malformed'],
+    currentTeammates: [{ status: 'running' }],
     tokenUsage: { totalTokens: 900_000, currentContext: { tokens: 124_000, contextWindow: 200_000, rawResponse: 'x'.repeat(1000) } },
   });
   // Spend without a snapshot (compacted or never reported) is not a fill.
   await insert('spent', 'Context bar spent', { tokenUsage: { totalTokens: 50_000, contextWindow: 200_000 } });
   // The production adapter supplies the FTS5 search helpers the SQLite path needs.
   const store = createPGLiteSessionStore(createSQLiteStoreAdapter(sqlite));
+  const projected = await sqlite.query<{ metadata: string }>(
+    `SELECT ${buildSyncedMetadataProjectionSql('metadata')} AS metadata FROM ai_sessions WHERE id = 'filled'`,
+  );
+  const syncedMetadata = JSON.parse(projected.rows[0].metadata);
+  expect(syncedMetadata.myNotes).toBe('Keep this task in view');
+  expect(syncedMetadata).not.toHaveProperty('currentTasks');
+
   const toRegistry = (entries: Awaited<ReturnType<typeof store.list>>) =>
     new Map(projectSessionList(entries, new Map()).map(s => [s.id, sessionListMetadata(s, '/p').contextUsage]));
 
   for (const entries of [await store.list('/p'), await store.search('/p', 'Context bar')]) {
     const registry = toRegistry(entries);
+    expect(entries.find(entry => entry.id === 'filled')).toMatchObject({ activeSubagentCount: 2, myNotes: 'Keep this task in view' });
     expect(registry.get('filled')).toEqual({ tokens: 124_000, contextWindow: 200_000 });
     expect(registry.has('spent')).toBe(true);
     expect(registry.get('spent')).toBeUndefined();

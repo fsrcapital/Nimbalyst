@@ -1,3 +1,4 @@
+import { isSessionAttentionReason } from '../ai/sessionWorkflow';
 import { decrypt } from './collabV3Crypto';
 import type { ClientMetadata } from './collabV3WireTypes';
 import type { CachedSessionIndex } from './sessionIndexMetadata';
@@ -23,6 +24,14 @@ export function buildClientMetadataFromRaw(
   const tokenUsage = metadata?.tokenUsage;
   const phase = metadata?.phase as string | undefined;
   const tags = metadata?.tags as string[] | undefined;
+  const myNotes = typeof metadata?.myNotes === 'string' ? metadata.myNotes : undefined;
+  const nextAction = typeof metadata?.nextAction === 'string' ? metadata.nextAction : undefined;
+  const waitingOn = typeof metadata?.waitingOn === 'string' ? metadata.waitingOn : undefined;
+  const attentionReasons = Array.isArray(metadata?.attentionReasons)
+    ? metadata.attentionReasons.filter(isSessionAttentionReason)
+    : undefined;
+  const hasWorkflow = myNotes !== undefined || nextAction !== undefined ||
+    waitingOn !== undefined || attentionReasons !== undefined;
   const draftInput = metadata?.draftInput as string | undefined;
   const draftUpdatedAt = metadata?.draftUpdatedAt as number | undefined;
   // SQLite stores the flag as 0/1. iOS decodes it strictly as Bool and skips
@@ -36,7 +45,7 @@ export function buildClientMetadataFromRaw(
   const hasDraftField = draftInput !== undefined;
   const hasNamingMarker = hasBeenNamed !== undefined;
 
-  if (!hasTokenUsage && !hasPhaseOrTags && !hasDraftField && !hasNamingMarker) return undefined;
+  if (!hasTokenUsage && !hasPhaseOrTags && !hasWorkflow && !hasDraftField && !hasNamingMarker) return undefined;
 
   const result: ClientMetadata = {};
   if (hasTokenUsage) {
@@ -47,6 +56,10 @@ export function buildClientMetadataFromRaw(
   }
   if (phase) result.phase = phase;
   if (tags && tags.length > 0) result.tags = tags;
+  if (myNotes !== undefined) result.myNotes = myNotes;
+  if (nextAction !== undefined) result.nextAction = nextAction;
+  if (waitingOn !== undefined) result.waitingOn = waitingOn;
+  if (attentionReasons !== undefined) result.attentionReasons = attentionReasons;
   if (hasDraftField) result.draftInput = draftInput;
   if (draftUpdatedAt) result.draftUpdatedAt = draftUpdatedAt;
   if (hasNamingMarker) result.hasBeenNamed = hasBeenNamed;
@@ -55,13 +68,17 @@ export function buildClientMetadataFromRaw(
 
 export function buildClientMetadataFromCacheEntry(entry: Pick<
   CachedSessionIndex,
-  'currentContext' | 'hasPendingPrompt' | 'phase' | 'tags' | 'draftInput' | 'draftUpdatedAt' | 'hasBeenNamed' | 'transcriptSyncDisabled'
+  'currentContext' | 'hasPendingPrompt' | 'phase' | 'tags' | 'myNotes' | 'nextAction' | 'waitingOn' | 'attentionReasons' | 'draftInput' | 'draftUpdatedAt' | 'hasBeenNamed' | 'transcriptSyncDisabled'
 >): ClientMetadata | undefined {
   if (
     !entry.currentContext &&
     entry.hasPendingPrompt === undefined &&
     !entry.phase &&
     !entry.tags &&
+    entry.myNotes === undefined &&
+    entry.nextAction === undefined &&
+    entry.waitingOn === undefined &&
+    entry.attentionReasons === undefined &&
     entry.draftInput === undefined &&
     entry.hasBeenNamed === undefined &&
     !entry.transcriptSyncDisabled
@@ -74,6 +91,10 @@ export function buildClientMetadataFromCacheEntry(entry: Pick<
     hasPendingPrompt: entry.hasPendingPrompt,
     phase: entry.phase,
     tags: entry.tags,
+    myNotes: entry.myNotes,
+    nextAction: entry.nextAction,
+    waitingOn: entry.waitingOn,
+    attentionReasons: entry.attentionReasons,
     draftInput: entry.draftInput,
     draftUpdatedAt: entry.draftUpdatedAt,
     hasBeenNamed: entry.hasBeenNamed,
@@ -100,6 +121,10 @@ export function mergeBulkClientMetadata(
     pendingMeta?.currentContext === undefined &&
     pendingMeta?.phase === undefined &&
     pendingMeta?.tags === undefined &&
+    pendingMeta?.myNotes === undefined &&
+    pendingMeta?.nextAction === undefined &&
+    pendingMeta?.waitingOn === undefined &&
+    pendingMeta?.attentionReasons === undefined &&
     pendingMeta?.draftInput === undefined &&
     pendingMeta?.draftUpdatedAt === undefined &&
     pendingMeta?.hasBeenNamed === undefined &&
@@ -113,6 +138,10 @@ export function mergeBulkClientMetadata(
     hasPendingPrompt,
     phase: pendingMeta?.phase ?? raw?.phase,
     tags: pendingMeta?.tags ?? raw?.tags,
+    myNotes: pendingMeta?.myNotes ?? raw?.myNotes,
+    nextAction: pendingMeta?.nextAction ?? raw?.nextAction,
+    waitingOn: pendingMeta?.waitingOn ?? raw?.waitingOn,
+    attentionReasons: pendingMeta?.attentionReasons ?? raw?.attentionReasons,
     draftInput: pendingMeta?.draftInput ?? raw?.draftInput,
     draftUpdatedAt: pendingMeta?.draftUpdatedAt ?? raw?.draftUpdatedAt,
     hasBeenNamed: pendingMeta?.hasBeenNamed ?? raw?.hasBeenNamed,
@@ -126,6 +155,10 @@ export function changeCarriesClientMetadata(metadata: Partial<SyncedSessionMetad
     ('hasPendingPrompt' in metadata) ||
     ('phase' in metadata) ||
     ('tags' in metadata) ||
+    ('myNotes' in metadata) ||
+    ('nextAction' in metadata) ||
+    ('waitingOn' in metadata) ||
+    ('attentionReasons' in metadata) ||
     ('draftInput' in metadata) ||
     ('hasBeenNamed' in metadata));
 }
@@ -141,6 +174,10 @@ export function buildSessionRoomClientMetadata(
     hasPendingPrompt: 'hasPendingPrompt' in meta ? meta.hasPendingPrompt : cached?.hasPendingPrompt,
     phase: 'phase' in meta ? meta.phase : cached?.phase,
     tags: 'tags' in meta ? meta.tags : cached?.tags,
+    myNotes: 'myNotes' in meta ? meta.myNotes : cached?.myNotes,
+    nextAction: 'nextAction' in meta ? meta.nextAction : cached?.nextAction,
+    waitingOn: 'waitingOn' in meta ? meta.waitingOn : cached?.waitingOn,
+    attentionReasons: 'attentionReasons' in meta ? meta.attentionReasons : cached?.attentionReasons,
     draftInput: 'draftInput' in meta ? meta.draftInput : cached?.draftInput,
     draftUpdatedAt: 'draftUpdatedAt' in meta ? meta.draftUpdatedAt : cached?.draftUpdatedAt,
     hasBeenNamed: 'hasBeenNamed' in meta ? meta.hasBeenNamed : cached?.hasBeenNamed,
@@ -158,6 +195,7 @@ const PENDING_METADATA_KEYS = [
   'title', 'provider', 'model', 'mode', 'workspaceId', 'sessionType', 'parentSessionId', 'worktreeId',
   'hostDeviceId', 'agentRole', 'createdBySessionId', 'isArchived', 'isPinned', 'updatedAt',
   'pendingExecution', 'isExecuting', 'queuedPrompts', 'currentContext', 'hasPendingPrompt', 'phase', 'tags',
+  'myNotes', 'nextAction', 'waitingOn', 'attentionReasons',
   'lastReadAt', 'draftInput', 'draftUpdatedAt', 'hasBeenNamed',
 ] as const;
 

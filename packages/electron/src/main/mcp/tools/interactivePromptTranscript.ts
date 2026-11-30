@@ -1,7 +1,7 @@
 /**
  * Synthetic transcript rows that make MCP interactive-prompt widgets render in
- * sessions that have NO SDK-streamed assistant `tool_use` block — chiefly the
- * genuine `claude-code-cli` path (NIM-806).
+ * sessions that have NO standalone SDK-streamed assistant `tool_use` block —
+ * the genuine `claude-code-cli` path and Codex MCP calls nested in code mode.
  *
  * Why this exists
  * ---------------
@@ -27,12 +27,14 @@
  *   - `nimbalyst_tool_result` → `parseToolResult` reads `tool_use_id`, `result`,
  *     `is_error`, producing the `tool_call_completed` that clears the widget.
  *
- * Scope guard: only the CLI path needs these (see `isClaudeCliSession`). The
- * existing `findByProviderToolCallId` dedup would also protect SDK/Codex, but
- * gating keeps the change strictly additive for the heavily-used paths.
+ * Codex code mode wraps MCP calls in functions.exec. A question can block
+ * before a standalone tool item reaches the raw log, so the MCP handlers also
+ * persist these rows for exec-* calls. Mobile projects those durable rows
+ * through CodexRawParserDispatcher, including the matching synthetic result.
  */
 
-import { AgentMessagesRepository, AISessionsRepository } from "@nimbalyst/runtime";
+import { AgentMessagesRepository } from "@nimbalyst/runtime/storage/repositories/AgentMessagesRepository";
+import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AISessionsRepository";
 import { markToolResultPersisted } from "../../services/ai/claudeCliToolResultSeen";
 
 /** JSON content for a synthetic `nimbalyst_tool_use` row (see contract above). */

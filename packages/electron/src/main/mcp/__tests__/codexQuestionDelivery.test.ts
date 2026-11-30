@@ -65,7 +65,7 @@ vi.mock("../../tray/TrayManager", () => ({
   TrayManager: { getInstance: () => ({ onPromptResolved() {} }) },
 }));
 vi.mock("../../services/NotificationService", () => ({
-  notificationService: {},
+  notificationService: { showBlockedNotification: vi.fn() },
 }));
 vi.mock("../../services/ClaudeSettingsManager", () => ({
   ClaudeSettingsManager: {},
@@ -91,6 +91,8 @@ import { codexQuestionTurns } from "../../services/ai/codexQuestionTurns";
 import { deliverCodexQuestionAnswer } from "../../services/ai/codexQuestionDelivery";
 import { ipcMain } from "electron";
 import { handleAskUserQuestion } from "../tools/askUserQuestionHandler";
+import { handleRequestUserInput } from '../tools/interactiveToolHandlers';
+import { projectRawMessagesToViewMessages } from '@nimbalyst/runtime/ai/server/transcript/projectRawMessages';
 import { registerSessionPromptResponseHandler } from "../../ipc/sessionPromptResponseHandler";
 import { registerInteractivePromptHandlers } from "../../services/ai/ipc/registerInteractivePromptHandlers";
 
@@ -156,6 +158,47 @@ afterEach(async () => {
 });
 
 describe("Codex first answer delivery", () => {
+  it('publishes and completes a structured code-mode question through the mobile prompt channel', async () => {
+    const promptId = 'exec-structured-question';
+    const input = { fields: [{ type: 'singleSelect', id: 'location', label: 'Work Location', options: [{ id: 'main', label: 'Main' }, { id: 'tree', label: 'Worktree' }] }] };
+    const pending = handleRequestUserInput(input, 'session', undefined, { params: { _meta: { callId: promptId } } });
+    const channel = `request-user-input-response:session:${promptId}`;
+    try {
+      await vi.waitFor(() => expect(ipcMain.listenerCount(channel)).toBe(1));
+      const project = () => projectRawMessagesToViewMessages(mocks.rows.map((row, index) => ({ ...row, id: index + 1 })), 'openai-codex');
+      expect((await project()).find(m => m.toolCall)?.toolCall).toMatchObject({ toolName: 'PromptForUserInput', arguments: input, status: 'running' });
+      const answers = { location: { type: 'singleSelect', selectedId: 'main' } };
+      ipcMain.emit(channel, {}, { answers, cancelled: false, respondedBy: 'mobile' });
+      expect(JSON.parse((await pending).content[0].text).answers).toEqual(answers);
+      expect((await project()).find(m => m.toolCall)?.toolCall?.status).toBe('completed');
+    } finally {
+      ipcMain.emit(channel, {}, { cancelled: true });
+      await pending;
+    }
+  });
+
+  it('publishes a code-mode question to the mobile transcript while the MCP call waits', async () => {
+    setup();
+    const pending = handleAskUserQuestion({ questions: [question] }, 'session', {
+      params: { _meta: { callId: 'exec-question' } },
+    });
+    try {
+      await vi.waitFor(() => expect([...codexQuestionTurns.current('session')!.questions].some(q => q.waiter)).toBe(true));
+      const messages = await projectRawMessagesToViewMessages(mocks.rows.map((row, index) => ({ ...row, id: index + 1 })), 'openai-codex');
+      const toolCall = messages.find(m => m.toolCall)?.toolCall;
+      expect(toolCall).toMatchObject({
+        toolName: 'AskUserQuestion', arguments: { questions: [question] }, status: 'running',
+      });
+      await deliverCodexQuestionAnswer('session', toolCall!.providerToolCallId!, {
+        answers: { 'Proceed?': 'Design' }, respondedBy: 'mobile',
+      });
+      expect(JSON.parse((await pending).content[0].text).answers).toEqual({ 'Proceed?': 'Design' });
+    } finally {
+      await codexQuestionTurns.end(codexQuestionTurns.current('session'));
+      await pending;
+    }
+  });
+
   it("recovers the first answer after the turn ended without an MCP abort", async () => {
     const turn = setup();
     const { pending } = await openQuestion();

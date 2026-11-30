@@ -74,6 +74,8 @@ vi.mock('electron', async () => {
     }
     readonly webContents = {
       on: (): void => {},
+      once: (): void => {},
+      off: (): void => {},
       setWindowOpenHandler: (): void => {},
       loadURL: (): Promise<void> => Promise.resolve(),
       close: (): void => {},

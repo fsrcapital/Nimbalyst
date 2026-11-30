@@ -24,6 +24,7 @@ import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AI
 import type { SessionChange } from '@nimbalyst/runtime/sync/types';
 import { getSyncProvider } from '../SyncManager';
 import { requestMobilePush } from './mobilePushRequest';
+import { notifyWebPushWaiting } from '../WebPushNotificationService';
 import { TrayManager } from '../../tray/TrayManager';
 import type { PromptKind } from '../../tray/fleetSnapshot';
 import { logger } from '../../utils/logger';
@@ -186,10 +187,17 @@ async function notifyMobileOfBlockedSession(sessionId: string): Promise<void> {
   try {
     const session = await AISessionsRepository.get(sessionId);
     const title = session?.title || 'AI Session';
-    await requestMobilePush(sessionId, title, 'Waiting for your response', {
-      force: true,
-      reason: 'awaiting_human',
-    });
+    await Promise.all([
+      requestMobilePush(sessionId, title, 'Waiting for your response', {
+        force: true,
+        reason: 'awaiting_human',
+      }),
+      notifyWebPushWaiting({
+        sessionId,
+        title,
+        workspacePath: session?.workspacePath,
+      }),
+    ]);
   } catch (err) {
     logger.main.warn(
       `[pendingPromptPersistence] Failed to request mobile push for blocked session ${sessionId}:`,

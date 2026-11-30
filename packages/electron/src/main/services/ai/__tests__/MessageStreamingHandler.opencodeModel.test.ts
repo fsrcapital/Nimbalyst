@@ -2,6 +2,7 @@
 
 import { EventEmitter } from "events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { setSessionWebhookListener } from '../../sessionWebhookSignals';
 
 const mocks = vi.hoisted(() => ({
   pushChange: vi.fn(),
@@ -259,6 +260,7 @@ async function runTurn(options: {
   session: Record<string, unknown>;
   provider: RecordingProvider;
   sessionManager?: Record<string, unknown>;
+  queued?: boolean;
 }) {
   mocks.providerFactory.createProvider.mockReturnValue(options.provider);
 
@@ -272,7 +274,7 @@ async function runTurn(options: {
     sendMessageHandler: null,
     processingQueuedPromptIds: new Set(),
     matchDebounceTimers: new Map(),
-    sessionsProcessingQueue: new Set(),
+    sessionsProcessingQueue: new Set(options.queued ? [options.session.id] : []),
     documentContextService: {
       prepareContext: vi.fn(() => ({ documentContext: {}, userMessageAdditions: {} })),
     },
@@ -302,6 +304,15 @@ describe("MessageStreamingHandler OpenCode turn config", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.providerFactory.getProvider.mockReturnValue(null);
+  });
+
+  it('records webhook failure when a queued provider returns normally after an in-band error', async () => {
+    const signal = vi.fn();
+    setSessionWebhookListener(signal);
+    try {
+      await runTurn({ session: openCodeSession(), provider: new RecordingProvider([{ type: 'error', error: 'Provider rejected the request' }]), queued: true });
+      expect(signal).toHaveBeenCalledWith('opencode-session', 'failed', 'Provider rejected the request');
+    } finally { setSessionWebhookListener(undefined); }
   });
 
   it("keeps the selected model through the final per-turn provider initialization", async () => {

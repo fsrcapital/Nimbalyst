@@ -355,6 +355,17 @@ const OverflowWrapper: React.FC<{
 /** Matches a UUID (v4-style hex with dashes) used as session reference hrefs. */
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+import {
+  FloatingPortal,
+  flip,
+  offset,
+  shift,
+  useDismiss,
+  useFloating,
+  useInteractions,
+  useRole,
+} from '@floating-ui/react';
+
 interface MarkdownRendererProps {
   content: string;
   isUser?: boolean;
@@ -363,6 +374,8 @@ interface MarkdownRendererProps {
    *  the `:line[:col]` suffix when the link had one, so the editor can scroll
    *  there instead of opening at the top. */
   onOpenFile?: (filePath: string, location?: TranscriptFileLocation) => void;
+  onOpenFileInDefaultApp?: (filePath: string) => void;
+  onCopyFilePath?: (filePath: string) => void;
   /**
    * @deprecated Session UUID references now render as a `SessionReferenceChip`
    * that opens the session via the `open-ai-session` event. Still accepted so
@@ -586,11 +599,122 @@ export function resolveTranscriptFileTargetFromHref(href?: string): TranscriptFi
 
 // Memoized: every new transcript message re-renders the visible rows, and
 // re-parsing each row's unchanged markdown dominated that render.
+interface TranscriptFileLinkProps {
+  href?: string;
+  children: React.ReactNode;
+  anchorProps: Record<string, unknown>;
+  style?: React.CSSProperties;
+  fileTarget: TranscriptFileTarget;
+  onOpenFile: (filePath: string, location?: TranscriptFileLocation) => void;
+  onOpenFileInDefaultApp?: (filePath: string) => void;
+  onCopyFilePath?: (filePath: string) => void;
+}
+
+function TranscriptFileLink({
+  href,
+  children,
+  anchorProps,
+  style,
+  fileTarget,
+  onOpenFile,
+  onOpenFileInDefaultApp,
+  onCopyFilePath,
+}: TranscriptFileLinkProps): React.ReactElement {
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const { refs, floatingStyles, context } = useFloating({
+    open: isMenuOpen,
+    onOpenChange: setIsMenuOpen,
+    placement: 'bottom-start',
+    middleware: [offset(4), flip({ padding: 8 }), shift({ padding: 8 })],
+  });
+  const dismiss = useDismiss(context);
+  const role = useRole(context, { role: 'menu' });
+  const { getFloatingProps } = useInteractions([dismiss, role]);
+  const hasContextActions = Boolean(onOpenFileInDefaultApp || onCopyFilePath);
+
+  const handleContextMenu = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!hasContextActions) return;
+    event.preventDefault();
+    refs.setPositionReference({
+      getBoundingClientRect: () => DOMRect.fromRect({
+        x: event.clientX,
+        y: event.clientY,
+        width: 0,
+        height: 0,
+      }),
+    });
+    setIsMenuOpen(true);
+  };
+
+  return (
+    <>
+      <a
+        {...anchorProps}
+        ref={refs.setReference}
+        href={href}
+        onContextMenu={handleContextMenu}
+        onClick={(event) => {
+          event.preventDefault();
+          onOpenFile(fileTarget.path, transcriptFileLocation(fileTarget));
+        }}
+        style={{
+          color: 'var(--nim-primary)',
+          textDecoration: 'underline',
+          cursor: 'pointer',
+          ...(style || {}),
+        }}
+      >
+        {children}
+      </a>
+      {isMenuOpen && (
+        <FloatingPortal>
+          <div
+            ref={refs.setFloating}
+            className="transcript-file-link-context-menu min-w-44 rounded-md border border-nim bg-nim-secondary py-1 shadow-lg"
+            style={floatingStyles}
+            {...getFloatingProps()}
+          >
+            {onOpenFileInDefaultApp && (
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full border-0 bg-transparent px-3 py-1.5 text-left text-sm text-nim hover:bg-nim-hover"
+                onClick={() => {
+                  onOpenFileInDefaultApp(fileTarget.path);
+                  setIsMenuOpen(false);
+                }}
+              >
+                Open in Default App
+              </button>
+            )}
+            {onCopyFilePath && (
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full border-0 bg-transparent px-3 py-1.5 text-left text-sm text-nim hover:bg-nim-hover"
+                onClick={() => {
+                  onCopyFilePath(fileTarget.path);
+                  setIsMenuOpen(false);
+                }}
+              >
+                Copy Path
+              </button>
+            )}
+          </div>
+        </FloatingPortal>
+      )}
+    </>
+  );
+}
+
+
 export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   content,
   isUser = false,
   isSystemMessage = false,
   onOpenFile,
+  onOpenFileInDefaultApp,
+  onCopyFilePath,
   messageId
 }: MarkdownRendererProps) {
   // Stable per-block key for the OverflowWrapper wrap-preference cache.
@@ -919,6 +1043,21 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
       const fileTarget =
         resolvedAutolink ?? (onOpenFile ? resolveTranscriptFileTargetFromHref(href) : null);
       const filePath = fileTarget?.path ?? null;
+      if (fileTarget && onOpenFile && (onOpenFileInDefaultApp || onCopyFilePath)) {
+        return (
+          <TranscriptFileLink
+            href={href}
+            anchorProps={props}
+            style={props.style}
+            fileTarget={fileTarget}
+            onOpenFile={onOpenFile}
+            onOpenFileInDefaultApp={onOpenFileInDefaultApp}
+            onCopyFilePath={onCopyFilePath}
+          >
+            {children}
+          </TranscriptFileLink>
+        );
+      }
       const isInternalLink = Boolean(filePath) || appActionLink;
       return (
         <a
@@ -1098,7 +1237,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
     // Extension overrides applied last so they can replace any of the
     // core component handlers above.
     ...contributions.components,
-  }), [codeBlockPersistKey, trackerReferencePreviewKey, isUser, onOpenFile, contributions.components]);
+  }), [codeBlockPersistKey, trackerReferencePreviewKey, isUser, onOpenFile, onOpenFileInDefaultApp, onCopyFilePath, contributions.components]);
 
   return (
     <div

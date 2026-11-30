@@ -5,6 +5,7 @@ import type { ExternalSessionSelection, ExternalSessionSummary, ExternalSessionS
 
 interface SessionToImport extends ExternalSessionSummary {
   selected: boolean;
+  fileSizeBytes?: number;
 }
 
 const selectionKey = (session: ExternalSessionSelection) =>
@@ -29,6 +30,13 @@ interface SessionImportDialogProps {
   filterByWorkspace?: boolean; // If true, only show sessions for current workspace
 }
 
+function formatFileSize(bytes: number | undefined): string | null {
+  if (!bytes || bytes < 0) return null;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (bytes >= 1024 * 1024) return `${Math.round(bytes / (1024 * 1024))} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 export const SessionImportDialog: React.FC<SessionImportDialogProps> = ({
   isOpen,
   onClose,
@@ -43,13 +51,6 @@ export const SessionImportDialog: React.FC<SessionImportDialogProps> = ({
   const [scopeNotice, setScopeNotice] = useState<string | null>(null);
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState('');
-
-  // Load sessions when dialog opens
-  useEffect(() => {
-    if (isOpen) {
-      loadSessions();
-    }
-  }, [isOpen]);
 
   const loadSessions = useCallback(async () => {
     setLoading(true);
@@ -108,6 +109,10 @@ export const SessionImportDialog: React.FC<SessionImportDialogProps> = ({
       setLoading(false);
     }
   }, [currentWorkspacePath, filterByWorkspace]);
+
+  useEffect(() => {
+    if (isOpen) void loadSessions();
+  }, [isOpen, loadSessions]);
 
   const handleImport = async () => {
     const selectedSessions = sessions

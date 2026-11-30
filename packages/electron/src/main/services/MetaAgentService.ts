@@ -41,6 +41,13 @@ import { extractMessageText, extractUserPrompts } from './metaAgentMessageText';
 import type { NotificationOptions, NotificationResult } from './NotificationService';
 import type { MobilePushResult } from '@nimbalyst/runtime/sync/types';
 import { composeNotificationTitle } from '../../shared/notificationTitle';
+import { findPendingInteractivePromptFromRows } from './pendingInteractivePromptRows';
+import { getLiveRemoteInteractivePrompt } from '../mcp/tools/interactivePromptLiveness';
+import {
+  resolveRemoteSessionCreation,
+  type RemoteSessionCreationInput,
+  type RemoteSessionCreationOptions,
+} from './remoteSessionCreation';
 
 type SessionStatusValue = 'idle' | 'running' | 'waiting_for_input' | 'error' | 'interrupted';
 type PromptType = 'permission_request' | 'ask_user_question_request' | 'exit_plan_mode_request';
@@ -337,6 +344,95 @@ export class MetaAgentService {
     // process-lifetime singletons.
     this.serverPort = null;
     this.started = false;
+  }
+
+  public async listRemoteSessionCreationOptions(
+    workspaceId: string,
+  ): Promise<RemoteSessionCreationOptions> {
+    if (!this.aiService) throw new Error('AI service not initialized');
+    return this.aiService.listRemoteAgentModels(workspaceId);
+  }
+
+  public async createRemoteSession(
+    workspaceId: string,
+    input: RemoteSessionCreationInput,
+    provenance: PromptProvenance = { actor: 'human', origin: 'mobile' },
+    onCreated?: (sessionId: string) => void,
+  ): Promise<{
+    sessionId: string;
+    title: string;
+    provider: string;
+    model: string;
+    worktreeId: string | null;
+    worktreePath: string | null;
+  }> {
+    if (!this.aiService) throw new Error('AI service not initialized');
+    const options = await this.listRemoteSessionCreationOptions(workspaceId);
+    const resolved = resolveRemoteSessionCreation(options, input);
+
+    let worktreeId: string | null = null;
+    let worktreePath: string | null = null;
+    if (resolved.useWorktree) {
+      const db = getDatabase();
+      if (!db) throw new Error('Database not initialized');
+      const worktreeStore = createWorktreeStore(db);
+      const gitWorktreeService = new GitWorktreeService();
+      const [dbNames, filesystemNames, branchNames] = await Promise.all([
+        worktreeStore.getAllNames(),
+        Promise.resolve(gitWorktreeService.getExistingWorktreeDirectories(workspaceId)),
+        gitWorktreeService.getAllBranchNames(workspaceId),
+      ]);
+      const existingNames = new Set([...dbNames, ...filesystemNames, ...branchNames]);
+      const finalName = gitWorktreeService.generateUniqueWorktreeName(existingNames);
+      const worktree = await gitWorktreeService.createWorktree(workspaceId, { name: finalName });
+      await worktreeStore.create(worktree);
+      gitRefWatcher.start(worktree.path).catch((error: Error) => {
+        console.error('[MetaAgentService] Failed to start GitRefWatcher for remote worktree:', error);
+      });
+      worktreeId = worktree.id;
+      worktreePath = worktree.path;
+    }
+
+    const sessionId = randomUUID();
+    await AISessionsRepository.create({
+      id: sessionId,
+      provider: resolved.provider,
+      model: resolved.model,
+      title: resolved.title,
+      workspaceId,
+      worktreeId: worktreeId ?? undefined,
+      agentRole: 'standard',
+      hasBeenNamed: !!input.title?.trim(),
+    } as any);
+
+    // Persist ownership and webhook registration before any task can execute.
+    onCreated?.(sessionId);
+    await this.aiService.queuePromptForSession(sessionId, resolved.prompt, undefined, {
+      promptProvenance: provenance,
+    });
+
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (window.isDestroyed()) continue;
+      window.webContents.send('sessions:refresh-list', { workspacePath: workspaceId, sessionId });
+      if (worktreeId) {
+        window.webContents.send('worktree:session-created', { sessionId, worktreeId });
+      }
+    }
+
+    await this.aiService.triggerQueuedPromptProcessingForSession(
+      sessionId,
+      worktreePath || workspaceId,
+      'mobile-control',
+    );
+
+    return {
+      sessionId,
+      title: resolved.title,
+      provider: resolved.provider,
+      model: resolved.model,
+      worktreeId,
+      worktreePath,
+    };
   }
 
   /**
@@ -877,6 +973,52 @@ export class MetaAgentService {
       options.includeFullResponse ?? true
     );
     return JSON.stringify(data, null, 2);
+  }
+
+  /** A read-only projection for machine clients. No input text or transcript rows.
+   * Read the tail: the older meta-agent projection is intentionally capped at the
+   * first 500 rows, which can return a stale response in a long-lived bot session. */
+  public async getBotSessionResult(workspaceId: string, sessionId: string) {
+    const session = await AISessionsRepository.get(sessionId);
+    if (!session || !sameWorkspaceIdentity(session.workspacePath, workspaceId)) throw new Error('Session not found.');
+    const [status, messages, files, queue, pendingPrompt, activeQueue] = await Promise.all([
+      this.getSessionStatusRow(sessionId, resolveStoredWorkspaceId(session.workspacePath, workspaceId)),
+      AgentMessagesRepository.listTail(sessionId, 2000),
+      SessionFilesRepository.getFilesBySession(sessionId, 'edited'),
+      databaseWorker.query<{ status: string; error_message: string | null }>(
+        `SELECT status, error_message FROM queued_prompts WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1`, [sessionId]),
+      this.getPendingInteractivePrompt(sessionId),
+      databaseWorker.query<{ id: string }>(
+        `SELECT id FROM queued_prompts WHERE session_id = $1 AND status IN ('pending', 'executing') LIMIT 1`, [sessionId]),
+    ]);
+    if (!status || typeof status.status !== 'string') throw new Error('Session state is not available yet.');
+    // Codex can run a session-naming reminder after persisting its final reply.
+    // That internal input and its tagged output are not a new user turn.
+    // Keep a genuine later input as the boundary even when it has no reply.
+    const userTurnMessages = messages.filter((m) => m.metadata?.promptType !== 'system_reminder');
+    let lastInput = -1;
+    for (let i = userTurnMessages.length - 1; i >= 0; i--) if (userTurnMessages[i].direction === 'input') { lastInput = i; break; }
+    const turn = userTurnMessages.slice(lastInput + 1);
+    const text = turn.filter((m) => m.direction === 'output').map((m) => extractMessageText(m.content, m.metadata)).filter(Boolean).join('\n\n');
+    const errors = turn.flatMap((m) => {
+      try { const value = JSON.parse(m.content); return typeof value.error === 'string' ? [value.error] : []; } catch { return []; }
+    });
+    if (queue.rows[0]?.status === 'failed' && queue.rows[0].error_message) errors.push(queue.rows[0].error_message);
+    const metadata = session.metadata as Record<string, unknown> | undefined;
+    return {
+      sessionId, state: status.status as string,
+      latestResponse: text ? text.slice(0, 50_000) : null,
+      responseTruncated: text.length > 50_000 || (messages.length === 2000 && lastInput < 0),
+      changedFiles: [...new Set(files.map((file) => this.stripWorkspacePath(file.filePath, session.worktreePath || workspaceId)))],
+      // Preserve explicitly recorded evidence; never infer a passing test/review
+      // from a successful agent turn. Narrative evidence remains in latestResponse.
+      tests: metadata?.testResults ?? { status: 'not_recorded', results: [] },
+      reviews: metadata?.reviewResults ?? { status: 'not_recorded', results: [] },
+      errors: [...new Set(errors)],
+      queueOutcome: queue.rows[0]?.status ?? null,
+      hasQueuedWork: activeQueue.rows.length > 0,
+      pendingPrompt,
+    };
   }
 
   private async listQueuedPromptsJson(
@@ -1503,10 +1645,47 @@ export class MetaAgentService {
   }
 
   private async getPendingInteractivePrompt(sessionId: string): Promise<PendingInteractivePrompt | null> {
-    // Interactive prompts are persisted in three different formats:
-    // 1. AskUserQuestion:  { type: "nimbalyst_tool_use", name: "AskUserQuestion", id: "...", input: { questions } }
+    // Codex may call Nimbalyst's MCP server from inside its `exec` meta-tool.
+    // In that path the transcript does not contain the nested AskUserQuestion
+    // until after the MCP call finishes, so expose the handler's live projection
+    // while it is blocked. Durable transcript reconstruction remains the
+    // restart-safe fallback for providers that persist the request up front.
+    const livePrompt = getLiveRemoteInteractivePrompt(sessionId);
+    if (livePrompt) return livePrompt;
+
+    // Interactive prompts are persisted in several provider-specific formats:
+    // 1. AskUserQuestion:  a Claude assistant message containing an MCP tool_use,
+    //    or the legacy { type: "nimbalyst_tool_use", name: "AskUserQuestion", ... } row
     // 2. ToolPermission:   { type: "nimbalyst_tool_use", name: "ToolPermission", id: "...", input: { requestId, toolName, ... } }
     // 3. ExitPlanMode:     { type: "exit_plan_mode_request", status: "pending", requestId: "..." }
+    const { rows: askUserQuestionRows } = await databaseWorker.query<{
+      id: string;
+      content: string;
+      created_at: Date;
+    }>(
+      `SELECT id, content, created_at
+       FROM ai_agent_messages
+       WHERE session_id = $1
+         AND (hidden = FALSE OR hidden IS NULL)
+         AND (
+           content LIKE '%AskUserQuestion%'
+           OR content LIKE '%"type":"ask_user_question_response"%'
+         )
+       ORDER BY created_at ASC`,
+      [sessionId]
+    );
+
+    const pendingAskUserQuestion = findPendingInteractivePromptFromRows(
+      askUserQuestionRows.map((row) => ({
+        id: row.id,
+        content: row.content,
+        createdAt: toMillis(row.created_at) ?? 0,
+      })),
+    );
+    if (pendingAskUserQuestion) {
+      return pendingAskUserQuestion as PendingInteractivePrompt;
+    }
+
     const { rows } = await databaseWorker.query<{
       id: string;
       content: string;
@@ -1518,7 +1697,6 @@ export class MetaAgentService {
          AND (hidden = FALSE OR hidden IS NULL)
          AND (
            (content LIKE '%"type":"exit_plan_mode_request"%' AND content LIKE '%"status":"pending"%')
-           OR (content LIKE '%"type":"nimbalyst_tool_use"%' AND content LIKE '%"name":"AskUserQuestion"%')
            OR (content LIKE '%"type":"nimbalyst_tool_use"%' AND content LIKE '%"name":"ToolPermission"%')
          )
        ORDER BY created_at ASC`,
@@ -1529,7 +1707,9 @@ export class MetaAgentService {
       try {
         const content = JSON.parse(row.content);
 
-        // Handle nimbalyst_tool_use format (AskUserQuestion and ToolPermission)
+        // AskUserQuestion is reconstructed above from both the Claude assistant
+        // tool_use shape and the legacy nimbalyst_tool_use shape. The remaining
+        // synthetic tool-use format here is ToolPermission.
         if (content.type === 'nimbalyst_tool_use') {
           const promptId = content.id || content.input?.requestId;
           if (!promptId) {
@@ -1553,20 +1733,6 @@ export class MetaAgentService {
 
           if (resultRows.length > 0) {
             continue;
-          }
-
-          if (content.name === 'AskUserQuestion') {
-            return {
-              id: row.id,
-              promptId,
-              promptType: 'ask_user_question_request',
-              createdAt: toMillis(row.created_at)!,
-              content: {
-                ...content,
-                questions: content.input?.questions || [],
-                questionId: promptId,
-              },
-            };
           }
 
           if (content.name === 'ToolPermission') {

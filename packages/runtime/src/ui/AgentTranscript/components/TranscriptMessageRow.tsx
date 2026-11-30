@@ -613,7 +613,7 @@ export const TranscriptMessageRow = React.memo(function TranscriptMessageRow({
     (el: HTMLDivElement | null) => registerMessageRef(index, el),
     [registerMessageRef, index]
   );
-  const { sessionId, workspacePath, onOpenFile, onOpenSession } = toolShared;
+  const { sessionId, workspacePath, onOpenFile, onOpenFileInDefaultApp, onCopyFilePath, onOpenSession } = toolShared;
   const isUser = message.type === 'user_message';
   const childUpdate = useMemo(() => isUser
     ? parseChildSessionUpdate(message.text ?? '', message.promptActor)
@@ -794,6 +794,8 @@ export const TranscriptMessageRow = React.memo(function TranscriptMessageRow({
           sessionId={sessionId}
           isLastMessage={info.isLastMessage}
           onOpenFile={onOpenFile}
+          onOpenFileInDefaultApp={onOpenFileInDefaultApp}
+          onCopyFilePath={onCopyFilePath}
           onOpenSession={onOpenSession}
           onCompact={onCompact}
           provider={provider}

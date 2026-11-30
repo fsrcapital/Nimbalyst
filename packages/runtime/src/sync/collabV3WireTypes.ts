@@ -473,6 +473,10 @@ export interface ClientMetadata {
   phase?: string;
   /** Arbitrary tags for categorization */
   tags?: string[];
+  myNotes?: string;
+  nextAction?: string;
+  waitingOn?: string;
+  attentionReasons?: import('../ai/sessionWorkflow').SessionAttentionReason[];
   /** Draft input text (unsent message) for cross-device sync */
   draftInput?: string;
   /** Epoch ms when draftInput was last updated by the sending device */

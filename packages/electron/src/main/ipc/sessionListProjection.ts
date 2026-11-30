@@ -63,6 +63,16 @@ export function projectSessionList(
       // Linked tracker item IDs
       linkedTrackerItemIds: (entry as any).linkedTrackerItemIds || undefined,
       contextUsage: entry.contextUsage,
+      myNotes: entry.myNotes,
+      nextAction: entry.nextAction,
+      waitingOn: entry.waitingOn,
+      attentionReasons: entry.attentionReasons,
+      needsAttention: entry.needsAttention,
+      activeSubagentCount: entry.activeSubagentCount,
+      cacheWarmEnabled: entry.cacheWarmEnabled,
+      cacheWarmNextAt: entry.cacheWarmNextAt,
+      cacheWarmLastAt: entry.cacheWarmLastAt,
+      cacheWarmLastStatus: entry.cacheWarmLastStatus,
       metadata: {},
     };
   });

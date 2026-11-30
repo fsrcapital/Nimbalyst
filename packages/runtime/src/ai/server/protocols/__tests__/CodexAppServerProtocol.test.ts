@@ -1,3 +1,4 @@
+import path from 'node:path';
 // @vitest-environment node
 import {setCodexShellTrackingHost} from '../codexAppServer/shellTracking';
 // Unit tests for CodexAppServerProtocol against a mock JSON-RPC peer.
@@ -186,6 +187,8 @@ describe('CodexAppServerProtocol', () => {
     const pending = kind === 'start' ? protocol.createSession(options) : protocol.resumeSession('existing', options);
     const init = await nextWrittenMatching(child, 'initialize');
     child.emitLine({ id: init.id, result: {} });
+    const roots = await nextWrittenMatching(child, 'skills/extraRoots/set');
+    child.emitLine({ id: roots.id, result: {} });
     const request = await nextWrittenMatching(child, 'thread/' + kind);
     child.emitLine({ id: request.id, result: { thread: { id: 'existing' }, sandbox: { type: 'workspaceWrite', writableRoots: ['/parent'] } } });
     const session = await pending;
@@ -203,6 +206,10 @@ describe('CodexAppServerProtocol', () => {
     child.emitLine({ id: init.id, result: {} });
     const request = await nextWrittenMatching(child, 'thread/' + kind);
     child.emitLine({ id: request.id, result: { thread: { id: 'existing' }, sandbox: { type: 'readOnly' } } });
+    if (process.platform === 'win32') {
+      const requirements = await nextWrittenMatching(child, 'configRequirements/read');
+      child.emitLine({ id: requirements.id, result: { requirements: { allowedSandboxModes: ['read-only'] } } });
+    }
     await rejected;
     expect(child.killed).toBe(true);
     expect(child.writtenLines.some((line: any) => line.method === 'turn/start')).toBe(false);
@@ -535,7 +542,7 @@ describe('CodexAppServerProtocol', () => {
 
     const rootsReq = await nextWrittenMatching(child, 'skills/extraRoots/set');
     expect(rootsReq.params).toEqual({
-      extraRoots: ['/tmp/ws/.agents/skills/.nimbalyst-generated'],
+      extraRoots: [path.join('/tmp/ws', '.agents', 'skills', '.nimbalyst-generated')],
     });
     child.emitLine({ id: rootsReq.id, result: {} });
 

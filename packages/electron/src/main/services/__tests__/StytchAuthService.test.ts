@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { files, fetchMock, openExternalMock } = vi.hoisted(() => ({
@@ -266,7 +267,7 @@ describe('StytchAuthService personal JWT scope guard', () => {
 
   it('does not expose an ambient team-org JWT as a personal JWT', () => {
     files.set(
-      '/mock/user-data/stytch-accounts.enc',
+      join('/mock/user-data', 'stytch-accounts.enc'),
       Buffer.from(JSON.stringify({
         version: 3,
         syncAccountId: 'org-personal',
@@ -431,7 +432,7 @@ describe('StytchAuthService explicit add-account intent regression', () => {
       personalUserId: 'member-sync',
     };
     files.set(
-      '/mock/user-data/stytch-accounts.enc',
+      join('/mock/user-data', 'stytch-accounts.enc'),
       Buffer.from(JSON.stringify({
         version: 3,
         syncAccountId: 'personal-sync',
@@ -493,7 +494,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
   }
 
   function persistedAccounts() {
-    return JSON.parse(files.get('/mock/user-data/stytch-accounts.enc')!.toString('utf8')) as {
+    return JSON.parse(files.get(join('/mock/user-data', 'stytch-accounts.enc'))!.toString('utf8')) as {
       syncAccountId: string;
       accounts: Array<{ personalOrgId: string; sessionToken: string }>;
     };
@@ -518,7 +519,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
       personalOrgId: 'personal-first',
     });
     expect(persistedAccounts().syncAccountId).toBe('personal-first');
-    expect(files.has('/mock/user-data/stytch-credentials.enc')).toBe(true);
+    expect(files.has(join('/mock/user-data', 'stytch-credentials.enc'))).toBe(true);
   });
 
   it('add-account appends a new org without changing singleton or sync stores', async () => {
@@ -530,7 +531,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
       orgId: 'personal-sync',
     });
     const authBefore = getAuthState();
-    const legacyBefore = files.get('/mock/user-data/stytch-credentials.enc')!.toString('utf8');
+    const legacyBefore = files.get(join('/mock/user-data', 'stytch-credentials.enc'))!.toString('utf8');
 
     await handleAuthCallback({
       intent: 'add-account',
@@ -543,13 +544,13 @@ describe('StytchAuthService auth callback intent matrix', () => {
     expect(getAccounts()).toHaveLength(2);
     expect(getSyncAccount()?.personalOrgId).toBe('personal-sync');
     expect(getAuthState()).toEqual(authBefore);
-    expect(files.get('/mock/user-data/stytch-credentials.enc')!.toString('utf8')).toBe(legacyBefore);
+    expect(files.get(join('/mock/user-data', 'stytch-credentials.enc'))!.toString('utf8')).toBe(legacyBefore);
   });
 
   it('add-account refreshes an existing org in place without changing singleton stores', async () => {
     await seedTwoAccounts();
     const authBefore = getAuthState();
-    const legacyBefore = files.get('/mock/user-data/stytch-credentials.enc')!.toString('utf8');
+    const legacyBefore = files.get(join('/mock/user-data', 'stytch-credentials.enc'))!.toString('utf8');
 
     await handleAuthCallback({
       intent: 'add-account',
@@ -563,7 +564,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
     expect(getAccounts()).toHaveLength(2);
     expect(getSyncAccount()?.personalOrgId).toBe('personal-sync');
     expect(getAuthState()).toEqual(authBefore);
-    expect(files.get('/mock/user-data/stytch-credentials.enc')!.toString('utf8')).toBe(legacyBefore);
+    expect(files.get(join('/mock/user-data', 'stytch-credentials.enc'))!.toString('utf8')).toBe(legacyBefore);
     expect(persistedAccounts().accounts.find((account) => account.personalOrgId === 'personal-secondary'))
       .toMatchObject({ sessionToken: 'secondary-token-refreshed' });
   });
@@ -594,7 +595,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
       personalOrgId: 'personal-sync',
     });
     expect(persistedAccounts().syncAccountId).toBe('personal-sync');
-    expect(JSON.parse(files.get('/mock/user-data/stytch-credentials.enc')!.toString('utf8')))
+    expect(JSON.parse(files.get(join('/mock/user-data', 'stytch-credentials.enc'))!.toString('utf8')))
       .toMatchObject({ sessionToken: 'sync-token-refreshed' });
     // The other account is untouched by the refresh.
     expect(persistedAccounts().accounts.find((entry) => entry.personalOrgId === 'personal-secondary'))
@@ -615,7 +616,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
 
     expect(getSyncAccount()?.personalOrgId).toBe('personal-sync');
     expect(getAuthState().sessionToken).toBe('sync-token-refreshed');
-    expect(JSON.parse(files.get('/mock/user-data/stytch-credentials.enc')!.toString('utf8')))
+    expect(JSON.parse(files.get(join('/mock/user-data', 'stytch-credentials.enc'))!.toString('utf8')))
       .toMatchObject({ sessionToken: 'sync-token-refreshed' });
     expect(persistedAccounts().accounts.find((account) => account.personalOrgId === 'personal-secondary'))
       .toMatchObject({ sessionToken: 'secondary-token' });
@@ -630,7 +631,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
   it('rejects a reauth callback from a different member of the target org', async () => {
     await seedTwoAccounts();
     const authBefore = getAuthState();
-    const persistedBefore = files.get('/mock/user-data/stytch-accounts.enc')!.toString('utf8');
+    const persistedBefore = files.get(join('/mock/user-data', 'stytch-accounts.enc'))!.toString('utf8');
 
     await expect(handleAuthCallback({
       intent: 'reauth',
@@ -642,7 +643,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
       orgId: 'personal-secondary',
     })).rejects.toThrow(/does not match the stored account/);
 
-    expect(files.get('/mock/user-data/stytch-accounts.enc')!.toString('utf8')).toBe(persistedBefore);
+    expect(files.get(join('/mock/user-data', 'stytch-accounts.enc'))!.toString('utf8')).toBe(persistedBefore);
     expect(getAuthState()).toEqual(authBefore);
     expect(getAccounts().find((account) => account.personalOrgId === 'personal-secondary'))
       .toMatchObject({ personalUserId: 'member-secondary', email: 'secondary@example.com' });
@@ -651,7 +652,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
   it('rejects an add-account callback from a different member of a stored org', async () => {
     await seedTwoAccounts();
     const authBefore = getAuthState();
-    const persistedBefore = files.get('/mock/user-data/stytch-accounts.enc')!.toString('utf8');
+    const persistedBefore = files.get(join('/mock/user-data', 'stytch-accounts.enc'))!.toString('utf8');
 
     await expect(handleAuthCallback({
       intent: 'add-account',
@@ -662,7 +663,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
       orgId: 'personal-sync',
     })).rejects.toThrow(/does not match the stored account/);
 
-    expect(files.get('/mock/user-data/stytch-accounts.enc')!.toString('utf8')).toBe(persistedBefore);
+    expect(files.get(join('/mock/user-data', 'stytch-accounts.enc'))!.toString('utf8')).toBe(persistedBefore);
     expect(getAuthState()).toEqual(authBefore);
     expect(getAuthState().sessionToken).toBe('sync-token');
   });
@@ -671,7 +672,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
   // to compare against, so the refresh is accepted and binds it.
   it('accepts a refresh for a legacy account with no bound member and backfills it', async () => {
     files.set(
-      '/mock/user-data/stytch-accounts.enc',
+      join('/mock/user-data', 'stytch-accounts.enc'),
       Buffer.from(JSON.stringify({
         version: 3,
         syncAccountId: 'personal-legacy',
@@ -707,7 +708,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
   it('reauth updates only the accounts map for a secondary account', async () => {
     await seedTwoAccounts();
     const authBefore = getAuthState();
-    const legacyBefore = files.get('/mock/user-data/stytch-credentials.enc')!.toString('utf8');
+    const legacyBefore = files.get(join('/mock/user-data', 'stytch-credentials.enc'))!.toString('utf8');
 
     await handleAuthCallback({
       intent: 'reauth',
@@ -720,7 +721,7 @@ describe('StytchAuthService auth callback intent matrix', () => {
 
     expect(getSyncAccount()?.personalOrgId).toBe('personal-sync');
     expect(getAuthState()).toEqual(authBefore);
-    expect(files.get('/mock/user-data/stytch-credentials.enc')!.toString('utf8')).toBe(legacyBefore);
+    expect(files.get(join('/mock/user-data', 'stytch-credentials.enc'))!.toString('utf8')).toBe(legacyBefore);
     expect(persistedAccounts().accounts.find((account) => account.personalOrgId === 'personal-secondary'))
       .toMatchObject({ sessionToken: 'secondary-token-refreshed' });
   });
@@ -891,7 +892,7 @@ describe('StytchAuthService sync-account persistence', () => {
       personalUserId: 'member-b',
     };
     files.set(
-      '/mock/user-data/stytch-accounts.enc',
+      join('/mock/user-data', 'stytch-accounts.enc'),
       Buffer.from(JSON.stringify({
         version: 2,
         primaryAccountId: 'personal-b',
@@ -913,7 +914,7 @@ describe('StytchAuthService sync-account persistence', () => {
     expect(getSyncAccount()?.personalOrgId).toBe('personal-a');
 
     const persisted = JSON.parse(
-      files.get('/mock/user-data/stytch-accounts.enc')!.toString('utf8'),
+      files.get(join('/mock/user-data', 'stytch-accounts.enc'))!.toString('utf8'),
     ) as Record<string, unknown>;
     expect(persisted).toMatchObject({ version: 3, syncAccountId: 'personal-a' });
     expect(persisted).not.toHaveProperty('primaryAccountId');
@@ -1041,7 +1042,7 @@ describe('StytchAuthService account refresh outcome classification', () => {
       personalUserId: 'member-other',
     };
     files.set(
-      '/mock/user-data/stytch-accounts.enc',
+      join('/mock/user-data', 'stytch-accounts.enc'),
       Buffer.from(JSON.stringify({
         version: 3,
         syncAccountId: 'personal-sync',

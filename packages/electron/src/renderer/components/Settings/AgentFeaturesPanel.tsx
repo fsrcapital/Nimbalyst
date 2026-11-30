@@ -256,8 +256,8 @@ export function AgentFeaturesPanel() {
             setAutoCommitEnabled(checked);
             posthog?.capture('auto_commit_toggled', { enabled: checked });
           }}
-          name="Auto-approve Commits"
-          description="Automatically approve when Claude proposes git commits."
+          name="Allow Unattended Commits"
+          description="Allow agents to commit session-edited files when you explicitly ask them to commit without another approval click."
         />
 
         <SettingsToggle

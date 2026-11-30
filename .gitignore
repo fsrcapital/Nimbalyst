@@ -20,6 +20,9 @@ out/
 out2/
 release/
 packages/electron/release/
+# Local unpacked and installer build variants
+/packages/electron/electron-dist-*/
+/packages/electron/release-*/
 # Not a build output: the Android release source set holds the inert
 # screenshot-mode stubs, and assembleRelease fails without them.
 !packages/android/app/src/release/

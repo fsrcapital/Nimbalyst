@@ -1,4 +1,5 @@
 import type { SessionSyncStatus } from '../../shared/sessionSyncStatus';
+import { aesGcmDecrypt } from '@nimbalyst/runtime/sync/aesGcm';
 import { directoryDeviceId } from './sync/directoryDeviceIdentity';
 import { remoteSessions } from './ai/remoteSessions';
 import { registerSessionHierarchyPublication } from './sync/sessionHierarchyPublication';
@@ -37,7 +38,6 @@ import { timeStartupPhase } from '../utils/startupTiming';
 import { resolveWorkspaceAttachmentStagingDirectory } from './attachments/attachmentStagingRoot';
 // Side effect: registers the mobile-sync image compressor and display_to_user image loader.
 import './sync/mobileSyncImages';
-import { aesGcmDecrypt } from '@nimbalyst/runtime/sync/aesGcm';
 
 function loadSyncModule() {
   return syncModule;

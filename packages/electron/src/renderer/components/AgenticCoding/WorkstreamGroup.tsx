@@ -197,7 +197,7 @@ export const WorkstreamGroup: React.FC<WorkstreamGroupProps> = ({
   const markSessionsRead = useSetAtom(markSessionsReadAtom);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
-    if (type !== 'workstream' || !projectPath) return;
+    if ((type !== 'workstream' && type !== 'worktree') || !projectPath) return;
     const hasSessionData = e.dataTransfer.types.includes('application/x-nimbalyst-session');
     if (!hasSessionData) return;
     e.preventDefault();
@@ -217,9 +217,6 @@ export const WorkstreamGroup: React.FC<WorkstreamGroupProps> = ({
     e.stopPropagation();
     setIsValidDropTarget(false);
 
-    // Only workstream groups accept drops, not worktree groups
-    if (type !== 'workstream') return;
-
     const dataStr = e.dataTransfer.getData('application/x-nimbalyst-session');
     if (!dataStr || !projectPath) return;
 
@@ -232,6 +229,24 @@ export const WorkstreamGroup: React.FC<WorkstreamGroupProps> = ({
       if (workspacePath !== projectPath) return;
       if (sessionId === id) return;
       if (parentId === id) return;
+
+      if (type === 'worktree') {
+        const result = await window.electronAPI.invoke('sessions:attach-to-worktree', {
+          sessionId,
+          worktreeId: id,
+          workspacePath: projectPath,
+        });
+        if (!result?.success) {
+          console.error('[WorkstreamGroup] Failed to attach session to worktree:', result?.error);
+          errorNotificationService.showError(
+            'Move to worktree failed',
+            result?.error || 'The session could not be attached to this worktree.',
+          );
+          return;
+        }
+        await refreshSessionList();
+        return;
+      }
 
       const success = await reparentSession({
         sessionId,
@@ -254,6 +269,10 @@ export const WorkstreamGroup: React.FC<WorkstreamGroupProps> = ({
       }
     } catch (error) {
       console.error('[WorkstreamGroup] Failed to handle drop:', error);
+      errorNotificationService.showError(
+        'Move session failed',
+        error instanceof Error ? error.message : 'The session could not be moved.',
+      );
     }
   }, [type, projectPath, id, reparentSession, refreshSessionList]);
 

@@ -9,7 +9,7 @@ import { SessionMovePicker } from './SessionMovePicker';
 import { WorktreeIcon } from '../common/WorktreeIcon';
 import { ProviderIcon } from '@nimbalyst/runtime/ui/icons/ProviderIcons';
 import { getRelativeTimeString } from '../../utils/dateFormatting';
-import { sessionOrChildProcessingAtom, sessionUnreadAtom, sessionPendingPromptAtom, sessionHasPendingInteractivePromptAtom, sessionShareAtom, sessionWakeupAtom, sessionLastActivityAtom } from '../../store';
+import { sessionOrChildProcessingAtom, sessionProcessingAtom, sessionActiveSubagentCountAtom, sessionUnreadAtom, sessionPendingPromptAtom, sessionHasPendingInteractivePromptAtom, sessionShareAtom, sessionWakeupAtom, sessionLastActivityAtom } from '../../store';
 import { sessionRegistryAtom, pendingSessionRenameAtom, createWorkstreamAtom } from '../../store/atoms/sessions';
 import { SessionContextMenu } from './SessionContextMenu';
 import { errorNotificationService } from '../../services/ErrorNotificationService';
@@ -17,6 +17,8 @@ import { FullTitleTooltip } from './FullTitleTooltip';
 import { settingAtom } from '../../store/atoms/settingAtomFamily';
 import { sessionAgentWakePendingAtom } from '../../store/atoms/teamInbox';
 import { sessionBackgroundTasksAtom, describeBackgroundWait } from '../../store/atoms/sessionBackgroundTasks';
+import type { SessionAttentionReason } from '@nimbalyst/runtime';
+import { SessionWorkflowPopover } from './SessionWorkflowPopover';
 
 /**
  * Combined status indicator that subscribes to this session's state atoms.
@@ -104,6 +106,52 @@ export const SessionStatusIndicator = memo<{ sessionId: string; messageCount?: n
   return null;
 });
 
+/** Token-free execution summary backed by live provider/session metadata. */
+export const SessionExecutionLabel = memo<{ sessionId: string; showIdle?: boolean }>(({ sessionId, showIdle = true }) => {
+  const isProcessing = useAtomValue(sessionProcessingAtom(sessionId));
+  const activeSubagentCount = useAtomValue(sessionActiveSubagentCountAtom(sessionId));
+  const isDelegated = useAtomValue(useMemo(() => atom(get => !!get(sessionRegistryAtom).get(sessionId)?.createdBySessionId), [sessionId]));
+  const label = activeSubagentCount > 0
+    ? `${activeSubagentCount} Subagent${activeSubagentCount === 1 ? '' : 's'} Working`
+    : isProcessing
+      ? isDelegated ? 'Delegated Agent Working' : 'Main Agent Working'
+      : showIdle
+        ? 'Idle'
+        : '';
+  if (!label) return null;
+  return (
+    <span
+      className={`session-execution-label inline-flex items-center gap-1 whitespace-nowrap ${activeSubagentCount > 0 || isProcessing ? 'text-[var(--nim-primary)]' : 'text-[var(--nim-text-faint)]'}`}
+      title={`Execution: ${label}. Derived from session state without prompting the agent.`}
+    >
+      <MaterialSymbol icon={activeSubagentCount > 0 ? 'groups' : isProcessing ? 'smart_toy' : 'pause'} size={10} />
+      {label}
+    </span>
+  );
+});
+
+// Delegation is provenance, independent of worktree/workstream grouping and activity.
+const SessionDelegationMarker = memo(function SessionDelegationMarker({ sessionId }: { sessionId: string }) {
+  const originTitle = useAtomValue(useMemo(() => atom(get => {
+    const registry = get(sessionRegistryAtom);
+    const originId = registry.get(sessionId)?.createdBySessionId;
+    if (!originId) return null;
+    return registry.get(originId)?.title || 'another session';
+  }), [sessionId]));
+
+  if (originTitle === null) return null;
+  return (
+    <div
+      className="session-delegation-marker mt-0.5 flex min-w-0 items-center gap-1 text-[0.625rem] text-[var(--nim-primary)]"
+      title={`Spawned by ${originTitle}. This agent reports back to its originating session. You can follow the work there; respond here if asked.`}
+    >
+      <MaterialSymbol icon="account_tree" size={11} />
+      <span className="shrink-0 font-medium">AI-Delegated</span>
+      <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[var(--nim-text-muted)]">From {originTitle}</span>
+    </div>
+  );
+});
+
 // This leaf owns its expiry timer: following never ticks the parent or sibling rows.
 const EXTERNAL_ACTIVITY_RECENT_MS = 30_000;
 const SessionExternalMarker = memo(function SessionExternalMarker({ sessionId }: { sessionId: string }) {
@@ -137,7 +185,7 @@ const PHASE_STYLES: Record<string, { label: string; color: string; bg: string }>
   complete: { label: 'Complete', color: 'var(--nim-success)', bg: 'rgba(74,222,128,0.12)' },
 };
 
-const SessionPhaseBadge = memo<{ phase: string }>(({ phase }) => {
+export const SessionPhaseBadge = memo<{ phase: string }>(({ phase }) => {
   const style = PHASE_STYLES[phase];
   if (!style) return null;
   return (
@@ -195,6 +243,13 @@ interface SessionListItemProps {
   uncommittedCount?: number; // Number of uncommitted files in this session
   branchedAt?: number; // Timestamp when this session was branched (branch tracking)
   phase?: string; // Kanban board phase (backlog, planning, implementing, validating, complete)
+  myNotes?: string;
+  nextAction?: string;
+  waitingOn?: string;
+  attentionReasons?: SessionAttentionReason[];
+  needsAttention?: boolean;
+  cacheWarmEnabled?: boolean;
+  cacheWarmNextAt?: number;
 }
 
 // Named rather than an inline arrow so the render profiler can report it by
@@ -238,9 +293,17 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
   uncommittedCount,
   branchedAt,
   phase,
+  myNotes,
+  nextAction,
+  waitingOn,
+  attentionReasons,
+  needsAttention = false,
+  cacheWarmEnabled,
+  cacheWarmNextAt,
 }) {
   const [showContextMenu, setShowContextMenu] = useState(false);
   const [contextMenuPosition, setContextMenuPosition] = useState({ x: 0, y: 0 });
+  const [rowHovered, setRowHovered] = useState(false);
   const [isRenaming, setIsRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const renameInputRef = useRef<HTMLInputElement>(null);
@@ -254,6 +317,7 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
   const hasInteractivePrompt = useAtomValue(sessionHasPendingInteractivePromptAtom(id));
   const hasPendingPromptAtom = useAtomValue(sessionPendingPromptAtom(id));
   const isAwaitingInput = hasInteractivePrompt || hasPendingPromptAtom;
+  const requiresAttention = isAwaitingInput || needsAttention;
 
   const handleRemoveFromWorkstream = useCallback(() => { void move(id, null); }, [move, id]);
   const moveIds = isSelected && selectedSessionIds && selectedSessionIds.length > 1 ? selectedSessionIds : [id];
@@ -385,11 +449,13 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
         ${hint?.valid ? 'drop-target-valid bg-[rgba(83,89,93,0.4)] border-2 border-dashed border-[var(--nim-primary)]' : ''}
         ${hint?.between && hint.valid ? 'border-t-2 border-[var(--nim-primary)]' : ''}
         ${isDraggable ? 'cursor-grab' : ''}
-        ${isAwaitingInput && !isActive ? 'bg-[rgba(251,191,36,0.08)]' : ''}
+        ${requiresAttention && !isActive ? 'bg-[rgba(251,191,36,0.08)]' : ''}
       `}
-      style={{ ...(isAwaitingInput ? { borderLeft: '2px solid var(--nim-warning)' } : {}), ...(treeContext ? { paddingLeft: 4, marginLeft: 0 } : {}), ...(hint && !hint.valid ? { cursor: 'not-allowed' } : {}) }}
+      style={{ ...(requiresAttention ? { borderLeft: '2px solid var(--nim-warning)' } : {}), ...(treeContext ? { paddingLeft: 4, marginLeft: 0 } : {}), ...(hint && !hint.valid ? { cursor: 'not-allowed' } : {}) }}
       onClick={onClick}
       onContextMenu={handleContextMenu}
+      onMouseEnter={() => setRowHovered(true)}
+      onMouseLeave={() => setRowHovered(false)}
       draggable={isDraggable}
       onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
@@ -405,7 +471,7 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
           onClick(e as unknown as React.MouseEvent);
         }
       }}
-      aria-label={`Session: ${displayTitle}, ${timestampLabel} ${relativeTime}${isLoaded ? ' (loaded in tab)' : ''}${isArchived ? ' (archived)' : ''}`}
+      aria-label={`Session: ${displayTitle}, ${timestampLabel} ${relativeTime}${waitingOn ? `, waiting on ${waitingOn}` : nextAction ? `, next action ${nextAction}` : ''}${isLoaded ? ' (loaded in tab)' : ''}${isArchived ? ' (archived)' : ''}`}
       aria-current={isActive ? 'page' : undefined}
     >
       {treeLeading}
@@ -484,6 +550,25 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
             <SessionContextUsageBar sessionId={id} />
             <SessionSpawnerLink sessionId={id} />
             {hint && <div className="session-tree-drop-hint text-xs text-[var(--nim-primary)]" role="status">{hint.label}</div>}
+            <SessionDelegationMarker sessionId={id} />
+            <div className="session-list-item-runtime mt-0.5 flex min-w-0 items-center gap-2 text-[0.625rem]">
+              <SessionExecutionLabel sessionId={id} />
+              <span className="session-git-location inline-flex min-w-0 items-center gap-1 text-[var(--nim-text-muted)]" title={isWorktreeSession ? 'Git Location: Worktree' : 'Git Location: Main Working Tree'}>
+                <MaterialSymbol icon="account_tree" size={10} />
+                <span className="overflow-hidden text-ellipsis whitespace-nowrap">{isWorktreeSession ? 'Worktree' : 'Main Tree'}</span>
+              </span>
+            </div>
+            {(waitingOn || nextAction) && (
+              <div
+                className={`session-list-item-workflow mt-0.5 flex min-w-0 items-center gap-1 text-[0.625rem] ${waitingOn ? 'text-[var(--nim-warning)]' : 'text-[var(--nim-text-muted)]'}`}
+                title={waitingOn ? `Waiting on: ${waitingOn}` : `Next action: ${nextAction}`}
+              >
+                <MaterialSymbol icon={waitingOn ? 'hourglass_top' : 'arrow_forward'} size={11} />
+                <span className="overflow-hidden text-ellipsis whitespace-nowrap">
+                  {waitingOn ? `Waiting: ${waitingOn}` : `Next: ${nextAction}`}
+                </span>
+              </div>
+            )}
           </>
         )}
       </div>
@@ -493,6 +578,17 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
             {uncommittedCount}
           </span>
         )}
+        <SessionWorkflowPopover
+          sessionId={id}
+          myNotes={myNotes}
+          nextAction={nextAction}
+          waitingOn={waitingOn}
+          attentionReasons={attentionReasons}
+          hasPendingPrompt={isAwaitingInput}
+          isRowHovering={rowHovered}
+          cacheWarmEnabled={cacheWarmEnabled}
+          cacheWarmNextAt={cacheWarmNextAt}
+        />
         <SessionStatusIndicator sessionId={id} messageCount={messageCount} />
 
       </div>
@@ -564,6 +660,13 @@ export const SessionListItem = memo<SessionListItemProps>(function SessionListIt
     prev.projectPath === next.projectPath &&
     prev.uncommittedCount === next.uncommittedCount &&
     prev.branchedAt === next.branchedAt &&
-    prev.phase === next.phase
+    prev.phase === next.phase &&
+    prev.myNotes === next.myNotes &&
+    prev.nextAction === next.nextAction &&
+    prev.waitingOn === next.waitingOn &&
+    prev.attentionReasons === next.attentionReasons &&
+    prev.needsAttention === next.needsAttention &&
+    prev.cacheWarmEnabled === next.cacheWarmEnabled &&
+    prev.cacheWarmNextAt === next.cacheWarmNextAt
   );
 });

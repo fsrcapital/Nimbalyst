@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(async (_row: any) => {}),
   send: vi.fn(),
   auto: true,
+  windowId: vi.fn(async () => 1 as number | null),
+  editedFiles: vi.fn(async () => [{ filePath: "/worktree/shared.txt" }]),
   ipcOn: vi.fn(),
   outcome: vi.fn(async (_opts: any): Promise<any> => ({ kind: 'not-committed' })),
   cancel: vi.fn(async (_s: string, _p: string) => true),
@@ -28,12 +30,13 @@ vi.mock('../../services/ai/CommitProposalExecution', () => ({
 vi.mock('../tools/promptResponsePoll', () => ({ findGitCommitProposalResponse: async () => null, findToolPermissionResponse: async () => null }));
 vi.mock('../../services/CommitTrackerLinker', () => ({ commitTrackerLinker: { linkBySession: async () => ({ closedItemIds: [] }) } }));
 vi.mock('@nimbalyst/runtime/storage/repositories/AgentMessagesRepository', () => ({ AgentMessagesRepository: { create: mocks.create } }));
+vi.mock('@nimbalyst/runtime/storage/repositories/SessionFilesRepository', () => ({ SessionFilesRepository: { getFilesBySession: mocks.editedFiles } }));
 vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({ AISessionsRepository: { get: async () => ({ title: 'Session', provider: 'claude-code' }) } }));
 vi.mock('@nimbalyst/runtime/storage/repositories/TranscriptMigrationRepository', () => ({
   TranscriptMigrationRepository: { hasService: () => true, getService: () => ({ processNewMessages: mocks.processNewMessages }) },
 }));
 vi.mock('../../database/PGLiteDatabaseWorker', () => ({ database: { query: async () => ({ rows: [] }) } }));
-vi.mock('../mcpWorkspaceResolver', () => ({ findWindowIdForWorkspacePath: async () => 1 }));
+vi.mock('../mcpWorkspaceResolver', () => ({ findWindowIdForWorkspacePath: mocks.windowId }));
 vi.mock('../tools/codexToolCallResolver', () => ({ resolveToolUseIdFromMcpRequest: async () => 'tool-1' }));
 vi.mock('../../services/gitEnv', () => ({ getGitSubprocessEnv: () => ({}) }));
 vi.mock('../../services/ai/pendingPromptPersistence', () => ({ setSessionPendingPrompt: async () => {} }));
@@ -53,6 +56,7 @@ vi.mock('../../services/SessionCommitService', () => ({ SessionCommitService: { 
 import { handleGitCommitProposal } from '../tools/interactiveToolHandlers';
 import { closeWaitingCommitProposals, isCommitProposalInFlight } from '@nimbalyst/runtime/ai/server/commitProposalInFlight';
 
+const unattended = { commitMode: 'unattended' as const, authorization: 'User requested a commit' };
 const LOCK_TIMEOUT = "Git operation 'git:commit' timed out waiting for lock on /worktree";
 const text = (result: any) => result.content.map((c: any) => c.text).join('\n');
 const proposalRow = () => mocks.create.mock.calls.map(([row]) => JSON.parse(row.content)).find(row => row.type === 'git_commit_proposal');
@@ -66,19 +70,66 @@ async function answerWidget(response: Record<string, unknown>) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.auto = true;
+  mocks.windowId.mockResolvedValue(1);
+  mocks.editedFiles.mockResolvedValue([{ filePath: "/worktree/shared.txt" }]);
+  mocks.create.mockResolvedValue(undefined);
   mocks.outcome.mockResolvedValue({ kind: 'not-committed' });
   mocks.cancel.mockResolvedValue(true);
   mocks.target.mockResolvedValue({ workspacePath: '/worktree', repoPath: '/worktree', files: ['/worktree/shared.txt'] });
 });
 
 it('uses the resolved checkout for auto-commit, durable proposals, and voice events', async () => {
-  await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'test', reasoning: 'test' }, 'session', '/parent', {});
+  await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'test', reasoning: 'test', commitMode: 'unattended', authorization: 'User requested a commit' }, 'session', '/parent', {});
   expect(mocks.target).toHaveBeenCalledWith('session', '/parent', ['shared.txt'], undefined);
+  expect(mocks.windowId).toHaveBeenCalledWith('/worktree');
   expect(mocks.commit).toHaveBeenCalledWith('/worktree', 'test', ['/worktree/shared.txt'], expect.objectContaining({ repoPath: '/worktree' }));
   const proposals = mocks.create.mock.calls.map(([row]) => JSON.parse(row.content));
   expect(proposals.find(row => row.type === 'git_commit_proposal')).toMatchObject({ workspacePath: '/worktree', repoPath: '/worktree', filesToStage: ['/worktree/shared.txt'], commitTargetVersion: 2 });
   expect(proposals.find(row => row.type === 'nimbalyst_tool_use').input).toMatchObject({ repoPath: '/worktree', filesToStage: ['/worktree/shared.txt'] });
   expect(mocks.send).toHaveBeenCalledWith('ai:gitCommitProposal', expect.objectContaining({ workspacePath: '/worktree', filesToStage: ['/worktree/shared.txt'] }));
+  expect(proposals.find(row => row.type === 'git_commit_proposal')).toMatchObject({ commitMode: 'unattended', authorization: 'User requested a commit' });
+});
+
+it('returns a useful error without publishing when the session has no live window', async () => {
+  mocks.windowId.mockResolvedValue(null);
+  const result = await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'test', reasoning: 'test' }, 'session', '/parent', {});
+  expect(result).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/Reopen the project window/) }] });
+  expect(mocks.create).not.toHaveBeenCalled();
+  expect(mocks.commit).not.toHaveBeenCalled();
+});
+
+it('keeps interactive review as the default even when Auto-Commit is enabled', async () => {
+  const pending = handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'test', reasoning: 'test' }, 'session', '/parent', {});
+  await vi.waitFor(() => expect(mocks.ipcOn).toHaveBeenCalled());
+  expect(mocks.commit).not.toHaveBeenCalled();
+  const proposal = mocks.create.mock.calls.map(([row]) => JSON.parse(row.content)).find(row => row.type === 'git_commit_proposal');
+  expect(proposal).toMatchObject({ autoApproved: false, commitMode: 'interactive' });
+  await answerWidget({ action: 'cancelled' });
+  expect((await pending).content[0].text).toMatch(/cancelled/);
+});
+
+it('rejects unattended commits unless enabled and limited to session-edited files', async () => {
+  const args = { filesToStage: ['shared.txt'], commitMessage: 'test', reasoning: 'test', commitMode: 'unattended', authorization: 'User requested a commit' };
+  mocks.auto = false;
+  const disabled = await handleGitCommitProposal(args, 'session', '/parent', {});
+  expect(disabled.isError).toBe(true);
+  expect(disabled.content[0].text).toMatch(/Auto-Commit setting/);
+
+  mocks.auto = true;
+  mocks.editedFiles.mockResolvedValue([{ filePath: '/worktree/other.txt' }]);
+  const unverified = await handleGitCommitProposal(args, 'session', '/parent', {});
+  expect(unverified.isError).toBe(true);
+  expect(unverified.content[0].text).toMatch(/session-edited/);
+  expect(mocks.commit).not.toHaveBeenCalled();
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it('does not start an unattended commit when its audit proposal cannot be saved', async () => {
+  mocks.create.mockRejectedValue(new Error('database unavailable'));
+  const result = await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'test', reasoning: 'test', commitMode: 'unattended', authorization: 'User requested a commit' }, 'session', '/parent', {});
+  expect(result.isError).toBe(true);
+  expect(result.content[0].text).toMatch(/audit record could not be saved/);
+  expect(mocks.commit).not.toHaveBeenCalled();
 });
 
 it('does not publish or execute a proposal when target validation fails', async () => {
@@ -95,7 +146,7 @@ it('does not publish or execute a proposal when target validation fails', async 
 it('reports a commit after an auto-commit lock timeout only when this proposal recorded one', async () => {
   mocks.commit.mockResolvedValue({ success: false, error: LOCK_TIMEOUT });
   mocks.outcome.mockResolvedValue({ kind: 'committed', commitHash: 'abc1234', commitDate: '2026-10-16T00:00:00Z' });
-  const result = await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
+  const result = await handleGitCommitProposal({ ...unattended, filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
   expect(result.isError).toBe(false);
   expect(text(result)).toContain('abc1234');
   expect(mocks.outcome).toHaveBeenCalledWith('session', 'tool-1');
@@ -103,7 +154,7 @@ it('reports a commit after an auto-commit lock timeout only when this proposal r
 
 it('says plainly that this call made no commit after an auto-commit lock timeout', async () => {
   mocks.commit.mockResolvedValue({ success: false, error: LOCK_TIMEOUT });
-  const result = await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
+  const result = await handleGitCommitProposal({ ...unattended, filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
   expect(result.isError).toBe(true);
   expect(text(result)).toMatch(/timed out waiting for lock[\s\S]*No commit was made by this call\. It is safe to retry/);
 });
@@ -115,7 +166,7 @@ it('marks the commit call in flight for exactly as long as the auto-commit runs'
     duringCommit = isCommitProposalInFlight('session');
     return { success: true, commitHash: 'abc1234' };
   });
-  await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
+  await handleGitCommitProposal({ ...unattended, filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
   expect(duringCommit).toBe(true);
   expect(isCommitProposalInFlight('session')).toBe(false);
 });
@@ -126,7 +177,7 @@ it('hands the auto-commit an abort signal tied to the MCP call so a real Stop is
     controller.abort();
     return { success: false, error: options.signal?.aborted ? 'Commit cancelled before it started' : 'signal not wired' };
   });
-  await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {}, { signal: controller.signal } as any);
+  await handleGitCommitProposal({ ...unattended, filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {}, { signal: controller.signal } as any);
   expect(mocks.commit.mock.calls[0][3].signal?.aborted).toBe(true);
 });
 
@@ -181,7 +232,7 @@ it('leaves a proposal to the commit the user already confirmed', async () => {
 it('still settles both paths and releases the in-flight mark when the outcome lookup fails', async () => {
   mocks.outcome.mockRejectedValue(new Error('ENOSPC: no space left on device'));
   mocks.commit.mockResolvedValue({ success: false, error: LOCK_TIMEOUT });
-  const auto = await handleGitCommitProposal({ filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
+  const auto = await handleGitCommitProposal({ ...unattended, filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
   expect(auto.isError).toBe(true);
   expect(text(auto)).toMatch(/Could not read this proposal's execution record/);
   expect(isCommitProposalInFlight('session')).toBe(false);
@@ -200,7 +251,8 @@ it('auto-commits into a sibling worktree target when auto-commit is on', async (
     worktree: { path: '/sibling', branch: 'feature' },
   });
   mocks.commit.mockResolvedValue({ success: true, commitHash: 'abc1234' });
-  const result = await handleGitCommitProposal({ workingDirectory: '/sibling', filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
+  mocks.editedFiles.mockResolvedValue([{ filePath: '/sibling/shared.txt' }]);
+  const result = await handleGitCommitProposal({ ...unattended, workingDirectory: '/sibling', filesToStage: ['shared.txt'], commitMessage: 'fix: x' }, 'session', '/parent', {});
   expect(text(result)).toContain('abc1234');
   expect(mocks.ipcOn).not.toHaveBeenCalled();
   expect(mocks.commit).toHaveBeenCalledWith('/sibling', 'fix: x', ['/sibling/shared.txt'], expect.objectContaining({ repoPath: '/sibling' }));
@@ -242,7 +294,8 @@ it('auto-commits an expanded directory that includes a file flagged as another s
     expansion: { requestedPaths: ['/worktree/design'], excludePaths: [], expandedFrom: { 'design/': 2 }, unmatchedExcludes: [] },
   });
   mocks.commit.mockResolvedValue({ success: true, commitHash: 'abc1234' });
-  const result = await handleGitCommitProposal({ filesToStage: ['design'], commitMessage: 'test' }, 'session', '/parent', {});
+  mocks.editedFiles.mockResolvedValue([{ filePath: '/worktree/design/a.txt' }, { filePath: '/worktree/design/b.txt' }]);
+  const result = await handleGitCommitProposal({ ...unattended, filesToStage: ['design'], commitMessage: 'test' }, 'session', '/parent', {});
   expect(text(result)).toContain('abc1234');
   expect(mocks.ipcOn).not.toHaveBeenCalled();
   expect(mocks.commit).toHaveBeenCalledWith('/worktree', 'test', ['/worktree/design/a.txt', '/worktree/design/b.txt'], expect.anything());

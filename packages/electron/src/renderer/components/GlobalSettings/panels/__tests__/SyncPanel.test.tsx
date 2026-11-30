@@ -30,7 +30,8 @@ vi.mock('../../../../contexts/DialogContext', () => ({
   useDialog: () => ({ confirm: vi.fn() }),
 }));
 vi.mock('../QRPairingModal', () => ({
-  QRPairingModal: () => null,
+  QRPairingModal: ({ isOpen, pairingTarget }: { isOpen: boolean; pairingTarget: string }) =>
+    isOpen ? <div data-testid="qr-pairing-modal" data-target={pairingTarget} /> : null,
 }));
 vi.mock('../../../Accounts/AccountLoginForm', () => ({
   AccountLoginForm: () => null,
@@ -80,6 +81,59 @@ function renderAccounts(accounts: PersonalAccountSummary[], configOverrides: Rec
     </Provider>,
   );
   return store;
+}
+
+function renderPairingSection(section: 'mobile' | 'web') {
+  const store = createStore();
+  store.set(syncConfigAtom, {
+    enabled: true,
+    serverUrl: '',
+    enabledProjects: ['C:\\Code\\Nimbalyst'],
+    docSyncEnabledProjects: [],
+    idleTimeoutMinutes: 5,
+  });
+  store.set(stytchAuthAtom, { isAuthenticated: true, user: { user_id: 'user-1' } });
+  render(
+    <Provider store={store}>
+      <SyncPanel section={section} />
+    </Provider>,
+  );
+}
+
+function renderWebAccess(options: { authenticated?: boolean } = {}) {
+  const projectPath = 'C:\\Code\\Nimbalyst';
+  const invoke = vi.fn(async (channel: string, ...args: unknown[]) => {
+    if (channel === 'get-recent-workspaces') {
+      return [{ path: projectPath, name: 'Nimbalyst' }];
+    }
+    if (channel === 'web-app:get-access') {
+      return { enabledProjects: [projectPath], preventSleepMode: 'pluggedIn' };
+    }
+    if (channel === 'web-app:set-project-selection') {
+      return { success: true, enabledProjects: args[0] };
+    }
+    return undefined;
+  });
+  (window as any).electronAPI.invoke = invoke;
+
+  const store = createStore();
+  store.set(syncConfigAtom, {
+    enabled: false,
+    serverUrl: '',
+    enabledProjects: [],
+    docSyncEnabledProjects: [],
+    idleTimeoutMinutes: 5,
+  });
+  store.set(stytchAuthAtom, {
+    isAuthenticated: options.authenticated ?? false,
+    user: null,
+  });
+  render(
+    <Provider store={store}>
+      <SyncPanel section="web" />
+    </Provider>,
+  );
+  return { invoke, projectPath };
 }
 
 describe('SyncPanel', () => {

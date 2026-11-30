@@ -1,9 +1,11 @@
 import Store from '../../utils/privateSettingsStore';
+import { resolve } from 'node:path';
 export { handleAskUserQuestion } from './askUserQuestionHandler';
 import { BrowserWindow, ipcMain } from "electron";
 import { AgentMessagesRepository } from "@nimbalyst/runtime/storage/repositories/AgentMessagesRepository";
 import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AISessionsRepository";
 import { TranscriptMigrationRepository } from "@nimbalyst/runtime/storage/repositories/TranscriptMigrationRepository";
+import { SessionFilesRepository } from "@nimbalyst/runtime/storage/repositories/SessionFilesRepository";
 import { STRUCTURED_INPUT_FIELD_TYPES } from "@nimbalyst/collab-protocol";
 import { getSessionStateManager } from "@nimbalyst/runtime/ai/server/SessionStateManager";
 import { notificationService } from "../../services/NotificationService";
@@ -51,8 +53,10 @@ import {
   shouldSettleFromSessionFallback,
 } from "./interactivePromptFallback";
 import {
+  clearLiveRemoteInteractivePrompt,
   clearLiveInteractivePrompt,
   noteLiveInteractivePrompt,
+  noteLiveRemoteInteractivePrompt,
 } from "./interactivePromptLiveness";
 import {
   attachInteractivePromptCall,
@@ -140,7 +144,7 @@ export function getInteractiveToolSchemas(sessionId: string | undefined) {
     },
     {
       name: "developer_git_commit_proposal",
-      description: `Propose files and commit message for a git commit; the user reviews and adjusts the proposal in an interactive widget before committing.
+      description: `Propose files and commit message for a git commit. The default opens an interactive review widget. When the user has explicitly instructed you to commit without another click, set commitMode to unattended and record that instruction in authorization. Unattended execution also requires the user's Auto-Commit setting and verifies selected files against this session's edited-file record.
 
 IMPORTANT: First call get_session_edited_files, cross-reference with git status, and include ALL session-edited files that have uncommitted changes — do not cherry-pick a subset.
 
@@ -151,6 +155,8 @@ Relative paths target the session's checkout (its worktree when linked). Absolut
 ONE REPOSITORY PER CALL. A commit cannot span repositories. If the files you are committing live in more than one repository (a workspace can have attached folders that are their own checkouts), call this tool once per repository — each call with only that repository's files and a commit message describing that repository's change. A call whose files span repositories is rejected.
 
 Commit message: type prefix (feat:/fix:/refactor:/docs:/test:/chore:), title states the user-visible outcome, focus on impact and why (not technique), lines under 72 chars, no emojis, dash bullets only for multiple distinct changes. If the commit resolves an issue or tracker item, include its canonical closing reference (e.g. Fixes #123, Closes ABC-123), or a neutral reference line if the closing syntax is unclear.`,
+      // A request can opt into unattended execution only when the user has
+      // enabled Auto-Commit in settings. Omission always means review in UI.
       inputSchema: {
         type: "object",
         properties: {
@@ -200,6 +206,15 @@ Commit message: type prefix (feat:/fix:/refactor:/docs:/test:/chore:), title sta
             type: "string",
             description:
               "Optional. Absolute path of another worktree of this session's repository (as listed by `git worktree list`) to commit into. Omit to commit in the session checkout.",
+          },
+          commitMode: {
+            type: "string",
+            enum: ["interactive", "unattended"],
+            description: "Defaults to interactive review. Unattended requires the Auto-Commit setting and session-edited files.",
+          },
+          authorization: {
+            type: "string",
+            description: "For unattended commits, the user's explicit commit instruction or approval, recorded with the commit result.",
           },
         },
         required: ["filesToStage", "commitMessage", "reasoning"],
@@ -493,6 +508,8 @@ async function runGitCommitProposal(
         reasoning?: string;
         workingDirectory?: unknown;
         excludePaths?: unknown;
+        commitMode?: "interactive" | "unattended";
+        authorization?: string;
       }
     | undefined;
 
@@ -566,19 +583,54 @@ async function runGitCommitProposal(
   }
   const proposalRepoPath = target.repoPath;
 
+  if (proposalArgs.commitMode && !["interactive", "unattended"].includes(proposalArgs.commitMode)) {
+    return { content: [{ type: "text", text: "Error: commitMode must be interactive or unattended" }], isError: true };
+  }
+  const isAutoCommit = proposalArgs.commitMode === "unattended";
+  if (isAutoCommit) {
+    let enabled = false;
+    try {
+      enabled = new Store({ name: "ai-settings" }).get("autoCommitEnabled", false) === true;
+    } catch {
+      // A settings failure must not enable an unattended commit.
+    }
+    if (!enabled) {
+      return { content: [{ type: "text", text: "Error: Unattended commit requires the Auto-Commit setting to be enabled." }], isError: true };
+    }
+    if (!proposalArgs.authorization?.trim()) {
+      return { content: [{ type: "text", text: "Error: Unattended commit requires an authorization reason from the user's commit instruction." }], isError: true };
+    }
+    try {
+      const edited = await SessionFilesRepository.getFilesBySession(sessionId!, "edited");
+      const key = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+      const sessionEdited = new Set(edited.map(file => key(file.filePath)));
+      const unverified = target.files.filter(file => !sessionEdited.has(key(file)));
+      if (unverified.length) {
+        return { content: [{ type: "text", text: `Error: Unattended commit includes files not recorded as session-edited: ${unverified.join(", ")}` }], isError: true };
+      }
+    } catch (error) {
+      return { content: [{ type: "text", text: `Error: Could not verify session-edited files: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
+    }
+  }
+
   // Find the target window (resolves worktree paths to parent project)
-  const commitWindowId = await findWindowIdForWorkspacePath(workspacePath);
+  const commitWindowId = await findWindowIdForWorkspacePath(target.workspacePath);
   if (!commitWindowId) {
     return {
-      content: [{ type: "text", text: `Error: No window found for workspace: ${workspacePath}` }],
+      content: [{ type: "text", text: `Error: No open window is available for session workspace ${target.workspacePath}. Reopen the project window and retry the commit proposal.` }],
       isError: true,
     };
   }
 
-  const commitWindow = BrowserWindow.fromId(commitWindowId);
+  let commitWindow = BrowserWindow.fromId(commitWindowId);
+  if (!commitWindow || commitWindow.isDestroyed()) {
+    // It may have closed between lookup and fromId while a replacement opened.
+    const replacementId = await findWindowIdForWorkspacePath(target.workspacePath);
+    commitWindow = replacementId ? BrowserWindow.fromId(replacementId) : null;
+  }
   if (!commitWindow || commitWindow.isDestroyed()) {
     return {
-      content: [{ type: "text", text: "Error: Window no longer exists" }],
+      content: [{ type: "text", text: `Error: No live window is available for session workspace ${target.workspacePath}. Reopen the project window and retry the commit proposal.` }],
       isError: true,
     };
   }
@@ -601,22 +653,6 @@ async function runGitCommitProposal(
   // them (NIM-7642, below), so it waits only for a commit they confirmed.
   cleanups.push(beginCommitProposalCall(targetSessionId));
 
-  // Decide before publishing: voice must never request approval for an automatic commit.
-  let isAutoCommit = false;
-  try {
-    const aiSettingsStore = new Store({ name: "ai-settings" });
-    isAutoCommit = aiSettingsStore.get("autoCommitEnabled", false) as boolean;
-  } catch {
-    // If we can't read settings, fall through to manual mode
-  }
-  // #1968: the auto-commit setting is the only thing that decides this. A
-  // validated sibling worktree target (#1756) and files another session also
-  // edited (#1955) used to force manual approval, which stopped every commit
-  // for agents that work in their own worktrees. Do not add a pause here.
-  const otherSessionFileCount = target.fileDetails?.filter(file => file.otherSession).length ?? 0;
-  if (target.expansion) {
-    console.log(`[MCP Server] Commit proposal ${proposalId} expanded ${JSON.stringify(target.expansion.expandedFrom)} to ${target.files.length} file(s); ${otherSessionFileCount} flagged as another session's.`);
-  }
   const expansionRecord = target.expansion
     ? {
         requestedPaths: target.expansion.requestedPaths,
@@ -626,7 +662,10 @@ async function runGitCommitProposal(
     : {};
   const expansionNote = expansionResultNote(target);
 
-  // Persist the proposal to database for durability
+
+  // Persist the proposal before any unattended commit so there is a durable
+  // record of the selected files, authorization, and requested message.
+  let proposalPersisted = false;
   try {
     const now = new Date();
 
@@ -656,6 +695,8 @@ async function runGitCommitProposal(
               filesToStage: proposalArgs.filesToStage,
               commitMessage: proposalArgs.commitMessage,
               reasoning: proposalArgs.reasoning,
+              commitMode: isAutoCommit ? "unattended" : "interactive",
+              authorization: isAutoCommit ? proposalArgs.authorization : undefined,
               // Resolved here, not sent by the model. The widget reads the tool
               // input, so this is the only place it can reach it.
               repoPath: proposalRepoPath,
@@ -690,6 +731,9 @@ async function runGitCommitProposal(
         filesToStage: proposalArgs.filesToStage,
         commitMessage: proposalArgs.commitMessage,
         reasoning: proposalArgs.reasoning,
+        commitMode: isAutoCommit ? "unattended" : "interactive",
+        authorization: isAutoCommit ? proposalArgs.authorization : undefined,
+        verification: isAutoCommit ? "session-edited-files" : undefined,
         workspacePath: target.workspacePath,
         // The repo this proposal commits into, resolved from the files. The
         // widget names it and renders paths relative to it -- an attached
@@ -706,6 +750,8 @@ async function runGitCommitProposal(
       hidden: false,
       createdAt: now,
     });
+    proposalPersisted = true;
+
     // #1890: the agent is blocked on this call, so no stream chunk or turn end
     // will run the transcript step; the widget would never see the rows above.
     if (TranscriptMigrationRepository.hasService()) {
@@ -738,7 +784,13 @@ async function runGitCommitProposal(
     if (!isAutoCommit) void setSessionPendingPrompt(targetSessionId, true);
   } catch (error) {
     console.error("[MCP Server] Failed to persist git commit proposal:", error);
-    // Continue anyway - worst case is no durability
+    if (isAutoCommit && !proposalPersisted) {
+      return {
+        content: [{ type: "text", text: `Error: Unattended commit was not started because its audit record could not be saved: ${error instanceof Error ? error.message : String(error)}` }],
+        isError: true,
+      };
+    }
+    // Interactive proposals can still reach their on-screen reviewer.
   }
 
   if (isAutoCommit) {
@@ -815,7 +867,8 @@ async function runGitCommitProposal(
       proposalId,
       ...response,
       respondedAt: timestamp,
-      respondedBy: "auto_commit",
+      respondedBy: "unattended_commit",
+      authorization: proposalArgs.authorization,
     };
     await database.query(
       `INSERT INTO ai_agent_messages (session_id, source, direction, content, created_at, hidden)
@@ -1424,15 +1477,22 @@ export async function handleRequestUserInput(
     void setSessionPendingPrompt(sessionId, true, "decision");
   }
 
-  // NIM-806: do NOT persist a synthetic nimbalyst_tool_use here (same reasoning
-  // as handleAskUserQuestion). The proxy observation bridge already persists the
-  // CLI's assistant turn containing this PromptForUserInput tool_use block (full
-  // name mcp__nimbalyst__PromptForUserInput, which CustomToolWidgets maps to
-  // RequestUserInputWidget), keyed by the same promptId. A second synthetic row
-  // landed ~before the proxy turn's text → widget rendered above its motivating
-  // text + a duplicate card. Settle still writes the synthetic tool_result.
-  // `isCliSession` is still needed by the settle path.
+  // The external CLI can block before proxy observation writes its assembled
+  // assistant turn. Persist the form immediately so the durable transcript
+  // always has a response surface. A later proxy turn reuses the same id and is
+  // deduplicated by ClaudeCodeRawParser.
+  // Codex code-mode MCP calls also need their own row: the enclosing exec
+  // event has no standalone form for the mobile transcript to render.
   const isCliSession = sessionId ? await isClaudeCliSession(sessionId) : false;
+  if (sessionId && (isCliSession || promptId.startsWith('exec-'))) {
+    await persistInteractivePromptToolUse({
+      sessionId,
+      toolUseId: promptId,
+      toolName: 'PromptForUserInput',
+      input: args,
+    });
+    broadcastMessageLogged(sessionId, workspacePath ?? '');
+  }
 
   // Notify renderer so the widget can pick up the prompt data immediately
   // (used for voice forwarding -- the widget itself reads from the tool call).

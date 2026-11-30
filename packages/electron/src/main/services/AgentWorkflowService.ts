@@ -236,6 +236,15 @@ function sanitizeFileName(value: string): string {
   return sanitizeCodexName(value).toLowerCase();
 }
 
+/**
+ * Claude's SDK reports project-owned commands and skills as `claude:name`,
+ * while the Claude CLI requires the project namespace to retain its leading dot:
+ * `/.claude:name`.
+ */
+function normalizeClaudeNativeWorkflowName(name: string): string {
+  return name.startsWith('claude:') ? `.${name}` : name;
+}
+
 function dedupePlugins(plugins: Array<{ type: 'local'; path: string }>): Array<{ type: 'local'; path: string }> {
   const seen = new Set<string>();
   const deduped: Array<{ type: 'local'; path: string }> = [];
@@ -592,7 +601,9 @@ export class AgentWorkflowService {
     const providerEntries = [
       ...this.buildDescriptorEntries(snapshot.descriptors, provider),
       ...this.buildProviderNativeEntries(provider, options.nativeCommands ?? [], options.nativeSkills ?? []),
-    ];
+    ].map(entry => usesCodexStyleAgentWorkflows(provider)
+      ? entry
+      : { ...entry, name: normalizeClaudeNativeWorkflowName(entry.name) });
 
     const seenNames = new Set<string>();
     return providerEntries.filter(entry => {
@@ -1089,15 +1100,18 @@ export class AgentWorkflowService {
 
     for (const command of nativeCommands) {
       const native = normalizeNativeWorkflow(command);
+      const nativeName = usesCodexStyleAgentWorkflows(provider)
+        ? native.name
+        : normalizeClaudeNativeWorkflowName(native.name);
       entries.push({
-        id: `provider-native:command:${native.name}`,
-        name: native.name,
+        id: `provider-native:command:${nativeName}`,
+        name: nativeName,
         // The command's own description first. The builtin table is copy for
         // commands the *provider* ships, so applying it to a name that came
         // from somebody's config describes a command nobody wrote.
         description: native.description
           || commandDescriptions[native.name]
-          || `Execute ${native.name} command`,
+          || `Execute ${nativeName} command`,
         source: native.source ?? unattributedSource,
         kind: 'command',
         sourceType: 'provider-native',
@@ -1109,10 +1123,13 @@ export class AgentWorkflowService {
 
     for (const skill of nativeSkills) {
       const native = normalizeNativeWorkflow(skill);
+      const nativeName = usesCodexStyleAgentWorkflows(provider)
+        ? native.name
+        : normalizeClaudeNativeWorkflowName(native.name);
       entries.push({
-        id: `provider-native:skill:${native.name}`,
-        name: native.name,
-        description: native.description || `Invoke the ${native.name} ${nativeSkillProviderLabel} skill`,
+        id: `provider-native:skill:${nativeName}`,
+        name: nativeName,
+        description: native.description || `Invoke the ${nativeName} ${nativeSkillProviderLabel} skill`,
         source: native.source ?? 'plugin',
         kind: 'skill',
         sourceType: 'provider-native',

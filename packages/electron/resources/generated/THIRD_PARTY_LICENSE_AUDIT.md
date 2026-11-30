@@ -2,29 +2,30 @@
 
 Generated from the installed dependency tree and its package legal files.
 
-- Packages scanned: 971
-- Review required: 0
+- Packages scanned: 981
+- Review required: 1
 - Approved exceptions: 3
 
 ## License Counts
 
 - 0BSD: 1
-- Apache-2.0: 29
+- Apache-2.0: 30
 - BlueOak-1.0.0: 12
 - BSD-2-Clause: 5
-- BSD-3-Clause: 66
+- BSD-3-Clause: 67
 - CC0-1.0: 2
 - EPL-2.0: 1
 - ISC: 68
 - LGPL-3.0: 1
-- MIT: 782
+- MIT: 789
+- MPL-2.0: 1
 - Python-2.0: 1
 - SEE LICENSE IN README.md: 1
 - Unlicense: 2
 
 ## Review Required
 
-- None
+- web-push@3.6.7: Manual review required for license MPL-2.0
 
 ## Approved Exceptions
 

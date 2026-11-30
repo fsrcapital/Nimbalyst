@@ -125,6 +125,24 @@ const CODEX_PARENT = {
   model: 'openai-codex:gpt-5.4',
 };
 
+describe('MetaAgentService remote prompt provenance', () => {
+  it('marks bot-created tasks as automation while retaining mobile defaults', async () => {
+    const service = MetaAgentService.getInstance();
+    const queuePromptForSession = vi.fn().mockResolvedValue({ id: 'queued' });
+    (service as any).aiService = {
+      listRemoteAgentModels: vi.fn(async () => ({ providers: [{ id: 'openai-codex', label: 'Codex', models: [{ id: 'openai-codex:gpt-5.4', label: 'Model' }] }] })),
+      queuePromptForSession,
+      triggerQueuedPromptProcessingForSession: vi.fn(),
+    };
+    const input = { provider: 'openai-codex' as const, model: 'openai-codex:gpt-5.4', prompt: 'Build a feature', useWorktree: false };
+    const provenance = { actor: 'agent' as const, origin: 'automation' as const, originConversationId: 'bot:connection-1' };
+    await service.createRemoteSession('/workspace/path', input, provenance);
+    expect(queuePromptForSession).toHaveBeenLastCalledWith(expect.any(String), input.prompt, undefined, { promptProvenance: provenance });
+    await service.createRemoteSession('/workspace/path', input);
+    expect(queuePromptForSession).toHaveBeenLastCalledWith(expect.any(String), input.prompt, undefined, { promptProvenance: { actor: 'human', origin: 'mobile' } });
+  });
+});
+
 
 describe('MetaAgentService child-spawn provider inheritance', () => {
   beforeEach(() => {

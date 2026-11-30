@@ -167,12 +167,13 @@ function fsyncDirectory(directory: string): void {
   }
 
   try {
-    // A failure HERE is a real durability failure, and it is propagated. It was
-    // previously swallowed alongside the platform case above, which meant the
-    // caller was told the credential was durable when the filesystem had said
-    // otherwise -- and the whole three-phase transaction is built on that answer
-    // being true.
     fsyncSync(handle);
+  } catch (error) {
+    // Windows can open a directory handle but does not allow Node to flush it.
+    // The credential file itself was flushed before the atomic rename.
+    if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') {
+      throw error;
+    }
   } finally {
     try { closeSync(handle); } catch { /* nothing useful to do */ }
   }

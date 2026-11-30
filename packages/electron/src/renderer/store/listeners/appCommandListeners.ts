@@ -14,6 +14,7 @@
  */
 
 import { store } from '@nimbalyst/runtime/store';
+import { initBrowserHttpAuthListeners } from './browserHttpAuthListeners';
 import {
   agentInsertPlanReferenceRequestAtom,
   closeActiveTabRequestAtom,
@@ -67,6 +68,7 @@ export function initAppCommandListeners(): () => void {
   initialized = true;
 
   const cleanups: Array<() => void> = [];
+  cleanups.push(initBrowserHttpAuthListeners());
 
   const u1 = window.electronAPI?.on?.('file-new-mockup', () => {
     store.set(newMockupRequestAtom, (v) => v + 1);

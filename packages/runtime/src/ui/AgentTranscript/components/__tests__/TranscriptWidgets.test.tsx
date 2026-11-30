@@ -1310,7 +1310,7 @@ describe('GitCommitConfirmationWidget', () => {
       autoCommitEnabled: true, gitCommit, trackEvent: vi.fn(),
     } as unknown as import('../CustomToolWidgets/InteractiveWidgetHost').InteractiveWidgetHost);
     const message = makeToolMessage('git_commit_proposal', {
-      commitMessage: 'fix: wait for result', filesToStage: ['file.ts'],
+      commitMessage: 'fix: wait for result', filesToStage: ['file.ts'], commitMode: 'unattended',
     });
     const tree = (msg: typeof message) => <JotaiProvider store={testStore}>
       <GitCommitConfirmationWidget message={msg} isExpanded={false} onToggle={() => {}} sessionId="auto-result" />
@@ -1507,6 +1507,13 @@ describe('GitCommitConfirmationWidget', () => {
 
       // The file reads as partially staged, not fully.
       expect(screen.getByTestId('git-commit-file-checkbox').dataset.checkState).toBe('partial');
+    });
+
+    it('keeps a proposal pending when unattended commits are enabled but not requested', async () => {
+      await renderWithDiffs({ autoCommitEnabled: true });
+      await screen.findByTestId('git-commit-hunk-exclusion-banner');
+      expect(screen.getByTestId('git-commit-widget').getAttribute('data-state')).toBe('pending');
+      expect(screen.getByTestId('git-commit-cancel')).toBeDefined();
     });
 
     it('sends only the selected hunk\'s ref to the host', async () => {

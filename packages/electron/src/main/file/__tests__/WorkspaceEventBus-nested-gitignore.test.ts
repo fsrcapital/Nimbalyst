@@ -23,7 +23,9 @@ const { mockFsWatch, mockWatcherCallbacks, originalPlatform } = vi.hoisted(() =>
   // Force fs.watch recursive path (macOS/Windows) even on Linux CI,
   // since this test mocks fs.watch, not chokidar.
   const originalPlatform = process.platform;
-  Object.defineProperty(process, 'platform', { value: 'darwin', writable: true });
+  if (originalPlatform !== 'win32') {
+    Object.defineProperty(process, 'platform', { value: 'darwin', writable: true });
+  }
   const mockWatcherCallbacks: Array<(eventType: string, filename: string | null) => void> = [];
   const mockFsWatch = vi.fn((_path: string, _opts: unknown, callback: (eventType: string, filename: string | null) => void) => {
     mockWatcherCallbacks.push(callback);
@@ -62,7 +64,7 @@ vi.mock('../../utils/logger', () => ({
 vi.mock('../../utils/workspaceDetection', () => ({
   isPathInWorkspace: (filePath: string, workspacePath: string) => {
     if (!filePath || !workspacePath) return false;
-    return filePath === workspacePath || filePath.startsWith(workspacePath + '/');
+    return filePath === workspacePath || filePath.startsWith(workspacePath + path.sep);
   },
 }));
 

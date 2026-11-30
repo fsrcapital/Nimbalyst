@@ -78,6 +78,10 @@ export interface CachedSessionIndex {
   phase?: string;
   /** Arbitrary tags for categorization */
   tags?: string[];
+  myNotes?: string;
+  nextAction?: string;
+  waitingOn?: string;
+  attentionReasons?: import('../ai/sessionWorkflow').SessionAttentionReason[];
   /** Unix timestamp ms when this session was last read by any device */
   lastReadAt?: number;
   /** Draft input text (unsent message) for cross-device sync */
@@ -128,6 +132,10 @@ export function mergeSessionIndexMetadata(
     tags: 'tags' in meta ? (meta as any).tags : cached.tags,
     lastReadAt: 'lastReadAt' in meta ? (meta as any).lastReadAt : cached.lastReadAt,
     draftInput: 'draftInput' in meta ? (meta as any).draftInput : cached.draftInput,
+    myNotes: 'myNotes' in meta ? meta.myNotes : cached.myNotes,
+    nextAction: 'nextAction' in meta ? meta.nextAction : cached.nextAction,
+    waitingOn: 'waitingOn' in meta ? meta.waitingOn : cached.waitingOn,
+    attentionReasons: 'attentionReasons' in meta ? meta.attentionReasons : cached.attentionReasons,
     draftUpdatedAt: 'draftUpdatedAt' in meta ? (meta as any).draftUpdatedAt : cached.draftUpdatedAt,
     hasBeenNamed: 'hasBeenNamed' in meta ? (meta as any).hasBeenNamed : cached.hasBeenNamed,
   };

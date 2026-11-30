@@ -42,6 +42,7 @@ import {
   type DocumentContext,
 } from '@nimbalyst/runtime/ai/server/types';
 import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
+import { signalSessionWebhook } from '../sessionWebhookSignals';
 import { startTurnLivenessTicker } from './turnLivenessTicker';
 import { agentCapabilitiesForProviderType } from '@nimbalyst/runtime/ai/server/agentCapabilities';
 import { isBedrockToolSearchError } from '@nimbalyst/runtime/ai/server/utils/errorDetection';
@@ -2297,6 +2298,9 @@ export class MessageStreamingHandler {
             // Detect Bedrock tool search error even if runtime didn't flag it
             const errorMsg = chunk.error || 'Unknown error occurred';
             providerError = errorMsg;
+            // Queued streams can end normally on an in-band error without a
+            // session:error transition. Preserve failure before queue settlement.
+            signalSessionWebhook(session.id, 'failed', errorMsg);
             if (chunk.isProcessCrash) providerCrashed = true;
             const isBedrockToolError = chunk.isBedrockToolError || isBedrockToolSearchError(errorMsg);
             const isServerError = chunk.isServerError || false;
@@ -2675,9 +2679,13 @@ export class MessageStreamingHandler {
               // before the timer fires.
               this.svc.hooklessWatcher.scheduleStop(session.id, 500);
 
-              // Play completion sound if enabled
-              const soundService = SoundNotificationService.getInstance();
-              soundService.playCompletionSound(workspacePath);
+              const isCacheWarmRefresh = documentContext?.promptOrigin === 'cache_warm';
+
+              // Cache refreshes are background maintenance, not user work.
+              if (!isCacheWarmRefresh) {
+                const soundService = SoundNotificationService.getInstance();
+                soundService.playCompletionSound(workspacePath);
+              }
 
               // Show OS notification if enabled and window not focused
               // Use lastTextSection (text after last tool call) for more relevant notification content
@@ -2699,22 +2707,24 @@ export class MessageStreamingHandler {
               //     : 'fullResponse',
               // });
 
-              await notificationService.showNotification({
-                title: composeNotificationTitle(sessionLabel, 'Response Ready'),
-                body: notificationBody,
-                kind: 'agent-complete',
-                sessionId: session.id,
-                workspacePath: workspacePath,
-                sourceLabel: sessionLabel,
-                provider: session.provider
-              });
+              if (!isCacheWarmRefresh) {
+                await notificationService.showNotification({
+                  title: composeNotificationTitle(sessionLabel, 'Response Ready'),
+                  body: notificationBody,
+                  kind: 'agent-complete',
+                  sessionId: session.id,
+                  workspacePath: workspacePath,
+                  sourceLabel: sessionLabel,
+                  provider: session.provider
+                });
+              }
 
               // Request mobile push notification for agent completion.
               // Only send when user has truly left their computer (screen locked or idle
               // past threshold). When the window is merely unfocused (user in another app),
               // the Electron notification above already covers it -- sending a mobile push
               // too causes duplicates via iPhone Mirroring / Continuity.
-              if (syncProvider && isDesktopTrulyAway()) {
+              if (!isCacheWarmRefresh && syncProvider && isDesktopTrulyAway()) {
                 void requestMobilePush(
                   session.id,
                   session.title || 'AI Session',

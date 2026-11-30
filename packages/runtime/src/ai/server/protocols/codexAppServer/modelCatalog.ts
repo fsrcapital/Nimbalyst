@@ -72,6 +72,8 @@ export async function listCodexCatalogModels(options: ListCodexCatalogModelsOpti
     env.PATH = Array.from(new Set([...vendorPath, ...existing])).join(path.delimiter);
     delete env.Path;
   }
+  delete env.OPENAI_API_KEY;
+  delete env.CODEX_API_KEY;
   if (options.apiKey) env.CODEX_API_KEY = options.apiKey;
 
   const child = spawn(options.binaryPath, ['app-server', '--listen', 'stdio://'], {

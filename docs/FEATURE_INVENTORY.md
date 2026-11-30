@@ -15,7 +15,7 @@ Maintain this when notable capabilities are added, significantly expanded, or re
 - **MockupLM editor** (`.mockup.html`) -- visual HTML/CSS mockup rendering with annotation layer
 - **PDF viewer** (`.pdf`)
 - **SQLite browser** (`.db`, `.sqlite`, `.sqlite3`, `.db3`) -- table browsing, SQL query runner, AI tools
-- **Browser** (`.html`, `.htm`, `.browser.json`) -- native Chromium `WebContentsView` (not an iframe, so frame-blocking sites load), URL bar / back-forward / reload, workspace-scoped `nim-preview://` local preview, source-mode toggle, and agentic control AI tools (navigate, click, type, evaluate, scroll, get_page_info, screenshot) over editor-backed or agent-owned headless sessions
+- **Browser** (`.html`, `.htm`, `.browser.json`) -- native Chromium `WebContentsView` (not an iframe, so frame-blocking sites load), URL bar / back-forward / reload, workspace-scoped `nim-preview://` local preview, source-mode toggle, and agentic control AI tools (navigate, click, type, evaluate, scroll, get_page_info, screenshot) over editor-backed or agent-owned headless sessions; visible browser tabs support HTTP Basic/Digest sign-in through a user-only dialog. On Windows, the custom fork supports opt-in Windows Credential Manager storage for `bwtstage.bluewavetrading.com`, with separate HTTP and WordPress entries and user-confirmed reuse; saved passwords are not returned to agent tools
 - **Image generation project editor** (`.imgproj`) -- multi-variant AI image generation with iterative refinement
 - **Astro editor** (`.astro`) -- schema-aware frontmatter form header
 - **Animation editor** (`.anim.json`) -- animated explainer diagrams with timeline editing, product UI frames, inline transcript playback, and HTML/GIF/MP4 export
@@ -83,8 +83,10 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Session creation, naming, archiving, deletion
 - Launch a new session from any workspace mode with the reusable composer popup (Cmd+Shift+N), including model/mode controls, mentions, slash commands, and attachments
 - Session search with full-text index (Cmd+L)
+- The desktop session list can hide AI-delegated sessions while preserving the current search.
 - Session pinning
 - Session branching / forking
+- Personal workflow metadata — notes, next action, waiting-on context, and explicit attention reasons — shown in session views and synced across paired devices; cache-warming controls preserve context for work that will resume later
 - Session tags and phase tracking, with opt-in phase toggles in the session list that hide sessions by phase (all phases shown by default; applies to top-level sessions, children follow their parent)
 - Session HTML export and clipboard copy
 - Shareable session links (E2E encrypted, 1/7/30 day expiry)
@@ -198,7 +200,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Commit history view with ahead/behind tracking and links to the AI sessions that produced commits
 - Branch switcher in the Git panel: searchable local and remote-only branches, new branch from a branch or commit, confirmation when uncommitted changes or a running agent session are in the checkout, and "Open session" for branches checked out in another worktree; the Log follows the checked-out branch unless pinned
 - Per-repository status, branches, file lists, and commit controls for multi-folder projects; Commit with AI proposes separate commits per repository; the title-bar branch, Git panel and new-worktree dialog follow the file open in the editor
-- Auto-commit mode (toggle)
+- Auto-Commit setting enables an explicitly requested unattended agent commit of files attributed to its session; the commit request and result record the user's authorization, and ordinary proposals still open the review widget
 - Merge/rebase conflict dialogs
 - Gitignore-aware file watching
 
@@ -302,6 +304,23 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Opt-in GPT Live voice can open existing synced project files and carry the file reference into a coding request; idle closes the paid connection and foreground resume restores bounded conversation context
 - GPT Live can announce source-desktop questions and completions with cross-device presentation ownership; the source workspace must be open in the desktop app. Interrupting a question readout requires reading it again before answering; completion announcements are explicitly dismissed on the phone.
 - Session fleet Live Activity — Lock Screen card and Dynamic Island mirroring the macOS menu bar strip, with the sessions waiting on you ranked by wait time; tap a row to open that session. Server-started, so it appears without opening the app; stays visible while using the Mac, dims when the Mac stops reporting, ends when the fleet goes quiet. Toggled in Settings
+
+## Mobile (Web)
+
+- Installable mobile command-center PWA paired to a desktop workspace
+- Browse workspace session hierarchies and transcripts, see live execution/subagent state, and filter sessions that need attention
+- Start desktop-backed Claude or Codex sessions (including isolated worktrees), send follow-up prompts, cancel running work, and answer permission, plan-approval, and question prompts
+- Edit session phase and personal workflow metadata (notes, next action, waiting-on context, and attention reasons), with web push notifications for waiting sessions
+- Enable or disable desktop-managed prompt-cache warming from the session workflow form; the desktop must remain running for automatic refreshes
+
+## Remote Bot Connections
+
+- Bots can enable or disable desktop-managed prompt-cache warming for their own sessions, using the same persistent setting as the desktop workflow form
+- External bots can delegate tasks to desktop-backed Claude or Codex over the private HTTPS gateway, exchange follow-ups, poll conversation/results after reconnecting, and answer pending AskUserQuestion prompts
+- Create and revoke dedicated bot credentials in Settings → Web App; each connection has its own project allowlist and can access only the sessions it creates, with isolated Git worktrees by default
+- Task and follow-up request IDs prevent duplicate execution on retries; permission and plan approvals remain human-only, and rich forms and commit proposals use the desktop UI
+- Opt-in session webhooks notify receivers of completed, failed, needs-input and cancelled work, with encrypted receiver configuration, persistent retries, event IDs for deduplication, and a read-only latest-result endpoint; Settings exposes test delivery and sanitized status/errors
+- Requires an awake, running desktop and a reachable gateway (such as the existing Tailscale HTTPS setup); includes a dependency-free workstation client and [integration guide](BOT_CONNECTIONS.md)
 
 ## Mobile (Android)
 

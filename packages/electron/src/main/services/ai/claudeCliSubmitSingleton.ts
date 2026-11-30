@@ -59,6 +59,7 @@ export async function submitClaudeCliPromptProduction(
       }
     },
     delay: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+    readTurnState: (sessionId: string) => manager.getClaudeCliLiveTurnState(sessionId),
   });
 
   // The CLI never runs through MessageStreamingHandler, so its human turns

@@ -25,6 +25,9 @@ const h = vi.hoisted(() => {
 });
 
 vi.mock('electron', () => ({ ipcMain: h.ipcMain }));
+vi.mock('../../TerminalSessionManager', () => ({ getTerminalSessionManager: () => undefined }));
+vi.mock('../claudeCliLauncherSingleton', () => ({ ensureClaudeCliSession: vi.fn() }));
+vi.mock('../claudeCliSubmitSingleton', () => ({ submitClaudeCliPromptProduction: vi.fn() }));
 vi.mock('../../../utils/logger', () => ({ logger: { main: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } }));
 vi.mock('../../../mcp/tools/interactivePromptTranscript', () => ({
   persistInteractivePromptToolResult: vi.fn(async (a: { sessionId: string; toolUseId: string; result: any }) => { h.rows.push(a); }),

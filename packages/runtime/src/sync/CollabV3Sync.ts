@@ -370,6 +370,7 @@ async function decryptSessionIndexEntry(
   let hasPendingPrompt: boolean | undefined;
   let phase: string | undefined;
   let tags: string[] | undefined;
+  let workflow: Pick<CachedSessionIndex, 'myNotes' | 'nextAction' | 'waitingOn' | 'attentionReasons'> = {};
   let draftInput: string | undefined;
   let draftUpdatedAt: number | undefined;
   let hasBeenNamed: boolean | undefined;
@@ -381,6 +382,7 @@ async function decryptSessionIndexEntry(
       hasPendingPrompt = clientMeta.hasPendingPrompt;
       phase = clientMeta.phase;
       tags = clientMeta.tags;
+      workflow = { myNotes: clientMeta.myNotes, nextAction: clientMeta.nextAction, waitingOn: clientMeta.waitingOn, attentionReasons: clientMeta.attentionReasons };
       // An empty string is a real value: it is how "clear draft" reaches the
       // renderer from another device.
       draftInput = clientMeta.draftInput;
@@ -426,6 +428,7 @@ async function decryptSessionIndexEntry(
 
   const cacheEntry: CachedSessionIndex = {
     ...decrypted,
+    ...workflow,
     phase,
     tags,
     draftInput,
@@ -2074,6 +2077,10 @@ export function createCollabV3Sync(config: SyncConfig): SyncProvider {
         const clientMeta = await decryptClientMetadata(broadcast.metadata.encryptedClientMetadata, broadcast.metadata.clientMetadataIv, session.encryptionKey);
         metadata.currentContext = clientMeta.currentContext;
         metadata.hasPendingPrompt = clientMeta.hasPendingPrompt;
+        metadata.myNotes = clientMeta.myNotes;
+        metadata.nextAction = clientMeta.nextAction;
+        metadata.waitingOn = clientMeta.waitingOn;
+        metadata.attentionReasons = clientMeta.attentionReasons;
         if (clientMeta.draftInput !== undefined) metadata.draftInput = clientMeta.draftInput;
         if (clientMeta.draftUpdatedAt !== undefined) metadata.draftUpdatedAt = clientMeta.draftUpdatedAt;
       } catch (err) {
@@ -3105,6 +3112,10 @@ export function createCollabV3Sync(config: SyncConfig): SyncProvider {
         hasPendingPrompt: cachedHasPendingPrompt,
         phase: clientMeta?.phase,
         tags: clientMeta?.tags,
+        myNotes: clientMeta?.myNotes,
+        nextAction: clientMeta?.nextAction,
+        waitingOn: clientMeta?.waitingOn,
+        attentionReasons: clientMeta?.attentionReasons,
         lastReadAt: cachedLastReadAt,
         draftInput: clientMeta?.draftInput,
         draftUpdatedAt: clientMeta?.draftUpdatedAt,
@@ -3430,6 +3441,10 @@ export function createCollabV3Sync(config: SyncConfig): SyncProvider {
             hasPendingPrompt: meta.hasPendingPrompt,
             phase: (meta as any).phase,
             tags: (meta as any).tags,
+            myNotes: meta.myNotes,
+            nextAction: meta.nextAction,
+            waitingOn: meta.waitingOn,
+            attentionReasons: meta.attentionReasons,
             lastReadAt: (meta as any).lastReadAt,
             draftInput: (meta as any).draftInput,
             draftUpdatedAt: (meta as any).draftUpdatedAt,

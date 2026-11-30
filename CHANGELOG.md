@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- Bug fixes go here -->
 - Commit proposals on Windows can commit staged case-only renames when both spellings are selected (#2031).
 - Reports and status updates can now start a turn in an idle session after a batching delay, without opening its tab (#2024).
+- The session list updates its keepalive indicator and next refresh time as soon as the setting changes.
 
 ### Removed
 <!-- Removed features go here -->

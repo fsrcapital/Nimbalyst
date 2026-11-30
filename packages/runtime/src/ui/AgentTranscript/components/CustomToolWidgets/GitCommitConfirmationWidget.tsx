@@ -962,7 +962,7 @@ export const GitCommitConfirmationWidget: React.FC<CustomToolWidgetProps> = ({
                     host.trackEvent('auto_commit_disabled', { source: 'commit_success_widget' });
                   }}
                 >
-                  Disable auto-approve
+                  Disable unattended commits
                 </button>
               </div>
             )}
@@ -984,15 +984,9 @@ export const GitCommitConfirmationWidget: React.FC<CustomToolWidgetProps> = ({
     return null;
   }
 
-  // Auto-approve is a preference, not evidence that the server committed.
-  // Wait for its result without issuing a second git:commit from the widget.
-  // #1890: the host records its own decision in the arguments; use it so the
-  // widget never spins on a proposal the host is holding for the user. The
-  // preference predicate covers only the moment before the host row lands.
-  const hostAutoApproved: boolean | undefined =
-    typeof args.autoApproved === 'boolean' ? args.autoApproved : undefined;
-  const autoApproved = hostAutoApproved ?? (!!host?.autoCommitEnabled && !targetWorktree);
-  if (autoApproved && !isCommitting) {
+  // An unattended request is committed by the MCP handler. Only the durable
+  // response above can report success; a settings toggle is not commit proof.
+  if (args.commitMode === 'unattended' || (args.commitMode === undefined && args.autoApproved === true)) {
     return (
       <div data-testid="git-commit-widget" data-state="committing"
         className="git-commit-widget rounded-lg bg-[var(--nim-bg-secondary)] border border-[var(--nim-border)] overflow-hidden">
@@ -1145,7 +1139,7 @@ export const GitCommitConfirmationWidget: React.FC<CustomToolWidgetProps> = ({
               }}
               className="accent-[var(--nim-primary)] w-3.5 h-3.5 cursor-pointer"
             />
-            <span className="text-[0.75rem] text-[var(--nim-text-muted)]">Auto-approve commits</span>
+            <span className="text-[0.75rem] text-[var(--nim-text-muted)]">Allow unattended commits</span>
           </label>
           <button
             data-testid="git-commit-cancel"

@@ -1,3 +1,4 @@
+import { hasSendableAIInput, shouldConsumeTypeaheadEnter } from './aiInputKeyboard';
 import React, { useRef, useEffect, KeyboardEvent, useState, useCallback, useMemo, forwardRef, useImperativeHandle } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { shouldAcceptPromptSuggestion } from './promptSuggestionKeys';
@@ -58,7 +59,7 @@ export interface AIInputProps {
   value: string;
   onChange: (value: string) => void;
   onSend: (message?: string) => void;
-  onCancel?: () => void;
+  onCancel?: (draft?: string) => void;
   disabled?: boolean;
   isLoading?: boolean;
   placeholder?: string;
@@ -219,6 +220,10 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
     onLaunchActionInNewSession,
   }, ref) => {
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    // Image saving is asynchronous; its completion must append to the latest
+    // controlled draft, including text typed after the paste began.
+    const latestValueRef = useRef(value);
+    latestValueRef.current = value;
     const [typeaheadMatch, setTypeaheadMatch] = useState<TriggerMatch | null>(null);
     const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
     const [selectedOption, setSelectedOption] = useState<TypeaheadOption | null>(null);
@@ -236,6 +241,9 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
 
     // Track attachments that are being processed (e.g., compressed)
     const [processingAttachments, setProcessingAttachments] = useState<Array<{ id: string; filename: string }>>([]);
+    // Enter can arrive while an image is still being validated/saved. Keep the
+    // user's send intent and submit once the attachment is available.
+    const pendingSendRef = useRef(false);
 
     // Track if content starting with '#' came from a paste (to prevent memory mode activation)
     const pastedHashContentRef = useRef(false);
@@ -949,6 +957,11 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
       const currentOptions = typeaheadMatch?.trigger === '@@' ? sessionMentionOptions
         : typeaheadMatch?.trigger === '@' ? fileMentionOptions
         : slashCommandOptions;
+      const consumeTypeaheadEnter = shouldConsumeTypeaheadEnter(
+        Boolean(typeaheadMatch),
+        currentOptions.length,
+        Boolean(selectedOption),
+      );
 
       // Open the model picker without moving to the mouse. The picker itself
       // takes focus on the current model so Arrow keys and Enter work at once.
@@ -985,12 +998,17 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
         }
 
         if (e.key === 'Enter' || e.key === 'Tab') {
-          e.preventDefault();
-          // Use selectedOption which is kept in sync with visual order by GenericTypeahead
-          if (selectedOption) {
+          // Use selectedOption which is kept in sync with visual order by GenericTypeahead.
+          // If it has not arrived yet, let Enter continue to the normal send
+          // path instead of swallowing the user's message.
+          if (consumeTypeaheadEnter && selectedOption) {
+            e.preventDefault();
             handleTypeaheadSelect(selectedOption);
+            return;
           }
-          return;
+          if (e.key === 'Tab') {
+            e.preventDefault();
+          }
         }
 
         if (e.key === 'Escape') {
@@ -1071,7 +1089,7 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
       // Handle Escape to cancel (only if typeahead is not open)
       if (e.key === 'Escape' && isLoading && onCancel) {
         e.preventDefault();
-        onCancel();
+        onCancel(value);
         return;
       }
 
@@ -1138,7 +1156,9 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
 
       // Queue on Cmd+Shift+Enter (if loading and queue handler exists)
       // Allow queueing when typeahead has no matching options (dropdown not visible)
-      const isTypeaheadVisible = typeaheadMatch && currentOptions.length > 0;
+      const isTypeaheadVisible = e.key === 'Enter'
+        ? consumeTypeaheadEnter
+        : Boolean(typeaheadMatch && currentOptions.length > 0);
       if (e.key === 'Enter' && e.shiftKey && (e.metaKey || e.ctrlKey) && !isTypeaheadVisible) {
         e.preventDefault();
         if (value.trim() && !disabled && isLoading && onQueue) {
@@ -1153,12 +1173,26 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
       // Skip if attachments are still being processed (e.g., image compression)
       if (e.key === 'Enter' && !e.shiftKey && !isTypeaheadVisible && !e.nativeEvent.isComposing) {
         e.preventDefault();
-        if (value.trim() && !disabled && processingAttachments.length === 0) {
+        if (hasSendableAIInput(value, attachments.length) && !disabled) {
+          if (processingAttachments.length > 0) {
+            pendingSendRef.current = true;
+            return;
+          }
           endDictationForSubmit();
           onSend(value);
         }
       }
     };
+
+    useEffect(() => {
+      if (processingAttachments.length > 0 || !pendingSendRef.current) return;
+      // Keep the intent until the attachment callback/value update has landed;
+      // those updates can commit one render after processing reaches zero.
+      if (!hasSendableAIInput(value, attachments.length) || disabled) return;
+      pendingSendRef.current = false;
+      endDictationForSubmit();
+      onSend(value);
+    }, [attachments.length, disabled, endDictationForSubmit, onSend, processingAttachments.length, value]);
 
     // Handle file attachment
     const handleFileAttachment = useCallback(async (file: File) => {
@@ -1166,6 +1200,10 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
 
       // Generate a temporary ID for tracking processing state
       const processingId = `processing-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+      // Mark the attachment as processing before any async validation so an
+      // immediate Enter after paste is held until the screenshot is ready.
+      setProcessingAttachments(prev => [...prev, { id: processingId, filename: file.name }]);
 
       // Capture undoCount at the START of the IPC. If undo() advances the
       // counter while the attachment:save IPC is in flight, the user undid
@@ -1221,8 +1259,9 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
           errorNotificationService.showError('Attachment Failed', result.error || 'Failed to save attachment');
         }
       } catch (error) {
-        // Remove from processing state on error
-        setProcessingAttachments(prev => prev.filter(p => p.id !== processingId));
+      // Remove from processing state on error
+      pendingSendRef.current = false;
+      setProcessingAttachments(prev => prev.filter(p => p.id !== processingId));
         pasteUndoCountRef.current.delete(processingId);
         console.error('[AIInput] Error handling file attachment:', error);
         errorNotificationService.showError('Attachment Failed', 'Failed to attach file');
@@ -1445,7 +1484,7 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
     }, [value, onChange, onAttachmentRemove, pushSnapshot, captureSnapshot]);
 
     const handleSend = () => {
-      if (value.trim() && !disabled && processingAttachments.length === 0) {
+      if (hasSendableAIInput(value, attachments.length) && !disabled && processingAttachments.length === 0) {
         endDictationForSubmit();
         onSend(value);
       }
@@ -1648,7 +1687,7 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
                 className="ai-chat-cancel-button w-9 h-9 flex items-center justify-center bg-red-600 border-none rounded-md text-white cursor-pointer transition-all duration-200 animate-pulse hover:bg-red-700 hover:scale-105 hover:animate-none"
                 onClick={() => {
                   console.log('[AIInput] Cancel button clicked, onCancel:', !!onCancel);
-                  onCancel();
+                  onCancel(value);
                 }}
                 title="Cancel request (Esc)"
                 aria-label="Cancel request"
@@ -1662,7 +1701,7 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
             <button
               className="ai-chat-send-button w-9 h-9 flex items-center justify-center bg-[var(--nim-primary)] border-none rounded-md text-white cursor-pointer transition-all duration-200 shrink-0 hover:enabled:bg-[var(--nim-primary-hover)] hover:enabled:scale-105 disabled:opacity-40 disabled:cursor-not-allowed"
               onClick={handleSend}
-              disabled={disabled || !value.trim() || processingAttachments.length > 0}
+              disabled={disabled || !hasSendableAIInput(value, attachments.length) || processingAttachments.length > 0}
               title={processingAttachments.length > 0 ? "Processing attachments..." : "Send message (Enter)"}
               aria-label="Send message"
             >

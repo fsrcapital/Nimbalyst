@@ -24,6 +24,7 @@ describe('buildClaudeCodeSystemPrompt', () => {
     // Core interactive tools now live on the eager `nimbalyst` server (Phase 2).
     expect(prompt).toContain('`mcp__nimbalyst__AskUserQuestion`');
     expect(prompt).toContain('`mcp__nimbalyst__PromptForUserInput`');
+    expect(prompt).not.toContain('`functions.wait`');
   });
 
   it('includes tracker-references guidance by default', () => {

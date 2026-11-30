@@ -27,10 +27,11 @@ import type {
   ChatSession,
   AgentMessage
 } from '@nimbalyst/runtime';
-import { filterSessionsForPersonalSync } from '@nimbalyst/runtime/sync';
+import { filterSessionsForPersonalSync, normalizeSessionWorkflowMetadata, resolveSessionAttention } from '@nimbalyst/runtime/sync';
 import { readSessionContextUsage } from '@nimbalyst/runtime/ai/sessionContextUsage';
 
 type PGliteLike = {
+  readonly dialect?: 'sqlite';
   query<T = any>(sql: string, params?: any[]): Promise<{ rows: T[] }>;
   runTransaction?(statements: HierarchyStatement[]): Promise<void>;
   searchTranscriptEventSessions?(
@@ -64,6 +65,23 @@ function buildSessionArchiveFilter(includeArchived: boolean, sessionAlias = 's',
 // for the metadata-corruption postmortem.
 const normalizeJsonObject = parseJsonObjectColumn;
 
+function buildWorkflowListFields(metadata: Record<string, any>): Pick<
+  SessionMeta,
+  'myNotes' | 'nextAction' | 'waitingOn' | 'attentionReasons' | 'needsAttention'
+> {
+  const workflow = normalizeSessionWorkflowMetadata(metadata);
+  const attention = resolveSessionAttention({
+    workflow,
+    hasPendingPrompt: metadata.hasPendingPrompt === true,
+  });
+
+  return {
+    ...workflow,
+    attentionReasons: attention.reasons.length ? attention.reasons : undefined,
+    needsAttention: attention.needsAttention,
+  };
+}
+
 /**
  * The metadata keys the session list reads, projected in SQL. Selecting the
  * whole column moved every session's blob (one row reached 993KB of task
@@ -76,13 +94,26 @@ const normalizeJsonObject = parseJsonObjectColumn;
 const SESSION_LIST_METADATA_KEYS = [
   'hasUnread', 'hasPendingPrompt', 'externalSource', 'externalLastActivityAt',
   'phase', 'tags', 'linkedTrackerItemIds', 'tokenUsage', 'userWorkstream',
+  'myNotes', 'nextAction', 'waitingOn', 'attentionReasons',
+  'cacheWarmEnabled', 'cacheWarmNextAt', 'cacheWarmLastAt', 'cacheWarmLastStatus',
 ] as const;
-function sessionListMetadataSql(): string {
-  return `${buildMetadataProjectionSql('s.metadata', SESSION_LIST_METADATA_KEYS, [`'nestedHasUnread', s.metadata->'metadata'->'hasUnread'`])} AS metadata`;
-}
-/** Search reads only token usage from metadata. */
-function sessionSearchMetadataSql(): string {
-  return `${buildMetadataProjectionSql('s.metadata', ['tokenUsage'])} AS metadata`;
+function sessionListMetadataSql(dialect: PGliteLike['dialect'], includeUnread: boolean): string {
+  // Count running work in the database so task descriptions and historic
+  // telemetry do not have to cross the worker boundary during list refreshes.
+  const running = (key: 'currentTasks' | 'currentTeammates') => {
+    const array = `s.metadata->'${key}'`;
+    if (dialect === 'sqlite') {
+      return `(SELECT COUNT(*) FROM json_each(${array}) AS task
+        WHERE CASE WHEN task.type = 'object' THEN task.value->>'status' END = 'running')`;
+    }
+    return `(SELECT COUNT(*) FROM jsonb_array_elements(
+      CASE WHEN jsonb_typeof(${array}) = 'array' THEN ${array} ELSE '[]'::jsonb END
+    ) AS task(value) WHERE task.value->>'status' = 'running')`;
+  };
+  // Claude task and teammate telemetry can describe the same running work.
+  const extra = [`'activeSubagentCount', GREATEST(${running('currentTasks')}, ${running('currentTeammates')})`];
+  if (includeUnread) extra.push(`'nestedHasUnread', s.metadata->'metadata'->'hasUnread'`);
+  return `${buildMetadataProjectionSql('s.metadata', SESSION_LIST_METADATA_KEYS, extra)} AS metadata`;
 }
 
 /** A metadata column SQL can merge into: absent, or a stored JSON object (not a string or array). */
@@ -154,6 +185,10 @@ const SYNCED_METADATA_KEYS = [
   'tokenUsage',
   'phase',
   'tags',
+  'myNotes',
+  'nextAction',
+  'waitingOn',
+  'attentionReasons',
   'draftInput',
   'draftUpdatedAt',
 ] as const;
@@ -878,7 +913,7 @@ export function createPGLiteSessionStore(db: PGliteLike, ensureDbReady?: EnsureR
       const { rows } = await db.query<any>(
         `SELECT s.id, s.provider, s.model, s.session_type, s.mode, s.agent_role, s.created_by_session_id, s.title, s.workspace_id,
                 s.worktree_id, s.parent_session_id, s.created_at, s.updated_at, s.is_archived, s.is_pinned,
-                s.branched_from_session_id, s.branch_point_message_id, s.branched_at, ${sessionListMetadataSql()},
+                s.branched_from_session_id, s.branch_point_message_id, s.branched_at, ${sessionListMetadataSql(db.dialect, true)},
                 COALESCE(child_stats.child_count, 0) as child_count
          FROM ai_sessions s
          LEFT JOIN worktrees w ON s.worktree_id = w.id
@@ -940,6 +975,7 @@ export function createPGLiteSessionStore(db: PGliteLike, ensureDbReady?: EnsureR
           // Replaces the legacy `metadata.pendingAskUserQuestion` flag,
           // which nothing was writing.
           hasPendingInteractivePrompt: !!metadata.hasPendingPrompt,
+          activeSubagentCount: Number(metadata.activeSubagentCount ?? 0),
           externalSource: metadata.externalSource === 'claude-code' || metadata.externalSource === 'openai-codex'
             ? metadata.externalSource : undefined,
           externalLastActivityAt: typeof metadata.externalLastActivityAt === 'number' && Number.isFinite(metadata.externalLastActivityAt)
@@ -951,7 +987,14 @@ export function createPGLiteSessionStore(db: PGliteLike, ensureDbReady?: EnsureR
           // Linked tracker item IDs from metadata JSONB
           linkedTrackerItemIds: Array.isArray(metadata.linkedTrackerItemIds) ? metadata.linkedTrackerItemIds : undefined,
           contextUsage: readSessionContextUsage(metadata.tokenUsage),
-        } satisfies SessionMeta & { hasPendingInteractivePrompt?: boolean; phase?: string; tags?: string[]; linkedTrackerItemIds?: string[] };
+          cacheWarmEnabled: metadata.cacheWarmEnabled === true,
+          cacheWarmNextAt: typeof metadata.cacheWarmNextAt === 'number' ? metadata.cacheWarmNextAt : undefined,
+          cacheWarmLastAt: typeof metadata.cacheWarmLastAt === 'number' ? metadata.cacheWarmLastAt : undefined,
+          cacheWarmLastStatus: metadata.cacheWarmLastStatus === 'success' || metadata.cacheWarmLastStatus === 'failed'
+            ? metadata.cacheWarmLastStatus
+            : undefined,
+          ...buildWorkflowListFields(metadata),
+        } satisfies SessionMeta;
       });
       return sessions.sort((a, b) => b.updatedAt - a.updatedAt);
     },
@@ -1005,7 +1048,7 @@ export function createPGLiteSessionStore(db: PGliteLike, ensureDbReady?: EnsureR
             s.branched_from_session_id,
             s.branch_point_message_id,
             s.branched_at,
-            ${sessionSearchMetadataSql()},
+            ${sessionListMetadataSql(db.dialect, false)},
             COALESCE(child_stats.child_count, 0) as child_count
           FROM ai_sessions s
           LEFT JOIN worktrees w ON s.worktree_id = w.id
@@ -1082,7 +1125,7 @@ export function createPGLiteSessionStore(db: PGliteLike, ensureDbReady?: EnsureR
           s.branched_from_session_id,
           s.branch_point_message_id,
           s.branched_at,
-          ${sessionSearchMetadataSql()},
+          ${sessionListMetadataSql(db.dialect, false)},
           ts_rank_cd(to_tsvector('english', COALESCE(s.title, '')), plainto_tsquery('english', $2)) * 2 as rank,
           COALESCE(child_stats.child_count, 0) as child_count
         FROM ai_sessions s
@@ -1179,6 +1222,7 @@ export function createPGLiteSessionStore(db: PGliteLike, ensureDbReady?: EnsureR
         const updatedAt = toMillis(row.updated_at)!;
         const branchedAt = toMillis(row.branched_at) ?? undefined;
         const childCount = parseInt(row.child_count) || 0;
+        const metadata = normalizeJsonObject(row.metadata);
         return {
           id: row.id,
           provider: row.provider,
@@ -1202,6 +1246,9 @@ export function createPGLiteSessionStore(db: PGliteLike, ensureDbReady?: EnsureR
           branchPointMessageId: row.branch_point_message_id ? parseInt(row.branch_point_message_id) : undefined,
           branchedAt,
           contextUsage: readSessionContextUsage(normalizeJsonObject(row.metadata).tokenUsage),
+          hasPendingInteractivePrompt: !!metadata.hasPendingPrompt,
+          activeSubagentCount: Number(metadata.activeSubagentCount ?? 0),
+          ...buildWorkflowListFields(metadata),
         } satisfies SessionMeta;
       });
     },

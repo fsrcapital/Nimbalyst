@@ -360,6 +360,35 @@ describe('PGLiteQueuedPromptsStore boot re-drive helpers', () => {
 describe('PGLiteQueuedPromptsStore.cleanup', () => {
   // Runs against a real SQLite database: the old data-modifying CTE was
   // Postgres-only, so the SQLite backend is the one that needs proving.
+  it('keeps only pending orchestration reports and statuses eligible for boot recovery', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nim-queued-boot-'));
+    const sqlite = new SQLiteDatabase({
+      dbDir: root,
+      schemaDir: path.resolve(__dirname, '..', '..', 'database', 'sqlite', 'schemas'),
+    });
+    try {
+      await sqlite.initialize();
+      await sqlite.query("INSERT INTO ai_sessions(id, provider, title) VALUES ('s1', 'claude', 'test')");
+      const store = createPGLiteQueuedPromptsStore(sqlite as never);
+      const agent = { actor: 'agent' as const, origin: 'session-orchestration' as const };
+      await store.create({ id: 'ordinary', sessionId: 's1', prompt: 'manual' });
+      await store.create({ id: 'instruction', sessionId: 's1', prompt: 'instruction', documentContext: {
+        promptProvenance: { ...agent, messageKind: 'instruction' },
+      } });
+      await store.create({ id: 'report', sessionId: 's1', prompt: 'report', documentContext: {
+        promptProvenance: { ...agent, messageKind: 'report' },
+      } });
+      await store.create({ id: 'status', sessionId: 's1', prompt: 'status', documentContext: {
+        promptProvenance: { ...agent, messageKind: 'status' },
+      } });
+      expect(await store.failAllPendingForSession('s1', 'Restarted', { keepAgentReports: true })).toBe(2);
+      expect((await store.listPending('s1')).map(prompt => prompt.id).sort()).toEqual(['report', 'status']);
+    } finally {
+      await sqlite.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('deletes only completed/failed rows older than the cutoff, on SQLite', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nim-queued-cleanup-'));
     const dbDir = path.join(tmp, 'sqlite-db');

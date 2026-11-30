@@ -75,7 +75,11 @@ export interface QueuedPromptsStore {
    * forever would leave the prompt silently stuck.
    * Returns the number of rows failed.
    */
-  failAllPendingForSession(sessionId: string, errorMessage: string): Promise<number>;
+  failAllPendingForSession(
+    sessionId: string,
+    errorMessage: string,
+    options?: { keepAgentReports?: boolean },
+  ): Promise<number>;
 
   /**
    * Atomically claim a pending prompt for execution.
@@ -304,13 +308,20 @@ export function createPGLiteQueuedPromptsStore(
       return rows.map((row) => row.session_id);
     },
 
-    async failAllPendingForSession(sessionId: string, errorMessage: string): Promise<number> {
+    async failAllPendingForSession(sessionId, errorMessage, options): Promise<number> {
       await ensureReady();
 
-      const { rows } = await db.query<any>(
+      const provenance = "document_context->'promptProvenance'";
+      const filter = options?.keepAgentReports
+        ? `AND NOT COALESCE(
+          ${provenance}->>'actor' = 'agent'
+          AND ${provenance}->>'origin' = 'session-orchestration'
+          AND ${provenance}->>'messageKind' IN ('report', 'status'), FALSE)`
+        : '';
+      const { rows } = await db.query<{ id: string }>(
         `UPDATE queued_prompts
          SET status = 'failed', completed_at = CURRENT_TIMESTAMP, error_message = $2
-         WHERE session_id = $1 AND status = 'pending'
+         WHERE session_id = $1 AND status = 'pending' ${filter}
          RETURNING id`,
         [sessionId, errorMessage]
       );

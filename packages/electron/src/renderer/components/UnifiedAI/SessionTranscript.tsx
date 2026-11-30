@@ -18,13 +18,14 @@ import { RemoteSessionTranscript } from './RemoteSessionTranscript';
 import React, { useCallback, useRef, useImperativeHandle, forwardRef, useEffect, useState, useMemo } from 'react';
 import { useAtom, useSetAtom, useAtomValue } from 'jotai';
 import { store, registerInteractiveWidgetHost, unregisterInteractiveWidgetHost } from '@nimbalyst/runtime/store';
-import type { SessionData, ChatAttachment, TranscriptViewMessage } from '@nimbalyst/runtime/ai/server/types';
+import { isAgentProvider, type SessionData, type ChatAttachment, type TranscriptViewMessage } from '@nimbalyst/runtime/ai/server/types';
 import type { ExitPlanModeDeferral } from '@nimbalyst/runtime/ai/exitPlanModeDeferral';
 import { agentCapabilitiesForProviderType } from '@nimbalyst/runtime/ai/server/agentCapabilities';
 import type { ToolCallDiffLoadResult } from '@nimbalyst/runtime/ai/server/transcript';
 import { AgentTranscriptPanel } from '@nimbalyst/runtime/ui/AgentTranscript/components/AgentTranscriptPanel';
 import type { TranscriptFileLocation } from '@nimbalyst/runtime/ui/AgentTranscript/components/MarkdownRenderer';
-import { ClaudeCliTerminalStrip } from './ClaudeCliTerminalStrip';
+import { ClaudeCliTerminalStrip, requiresExplicitAgentResume } from './ClaudeCliTerminalStrip';
+import { hasSendableAIInput } from './aiInputKeyboard';
 import { ClaudeCliNotInstalledNotice } from './ClaudeCliNotInstalledNotice';
 import type { HunkSelection, InteractiveWidgetHost, PermissionScope } from '@nimbalyst/runtime/ui/AgentTranscript/components/CustomToolWidgets/InteractiveWidgetHost';
 import type { TodoItem } from '@nimbalyst/runtime/ui/AgentTranscript/types';
@@ -56,7 +57,7 @@ import { supportsWorkspaceSlashCommands } from '../Typeahead/slashCommandAutocom
 import type { TextSelection } from './TextSelectionIndicator';
 import { type SerializableDocumentContext } from '../../hooks/useDocumentContext';
 import { serializeEditorContextItemsForIpc } from './editorContextSerialization';
-import { isClaudeCliTerminalSession } from './claudeCliInputRouting';
+import { interruptClaudeCliWithDraft, isClaudeCliTerminalSession } from './claudeCliInputRouting';
 import { expandSessionMentions } from './sessionMentions';
 import { diffTreeGroupByDirectoryAtom, setDiffTreeGroupByDirectoryAtom } from '../../store/atoms/projectState';
 import { openSettingsCommandAtom } from '../../store/atoms/settingsNavigation';
@@ -131,7 +132,7 @@ import {
   type ComposerDisabledReason,
   type SendBlockedReason,
 } from '../../../shared/analytics/sendOutcomes';
-import { setAgentModeSettingsAtom, showPromptAdditionsAtom, hasExternalEditorAtom, externalEditorNameAtom, openInExternalEditorAtom, defaultAgentModelAtom, defaultEffortLevelAtom, defaultThinkingModeAtom, chatShowToolCallsAtom, developerModeAtom } from '../../store/atoms/appSettings';
+import { setAgentModeSettingsAtom, showPromptAdditionsAtom, hasExternalEditorAtom, externalEditorNameAtom, openInExternalEditorAtom, copyFilePathAtom, defaultAgentModelAtom, defaultEffortLevelAtom, defaultThinkingModeAtom, chatShowToolCallsAtom, developerModeAtom } from '../../store/atoms/appSettings';
 import { supportsEffortLevel, supportsThinkingToggle, parseEffortLevel, resolveThinkingMode, type EffortLevel, type ThinkingMode } from '../../utils/modelUtils';
 import { buildPlanImplementationPrompt, resolvePlanFilePath } from '../../utils/pathUtils';
 import { resolveTranscriptClickPath } from '../../utils/resolveTranscriptClickPath';
@@ -746,6 +747,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   // (not a bare boolean) so the flag can't leak across sessions if this component
   // instance is reused for a different sessionId.
   const [startedCliSessionId, setStartedCliSessionId] = useState<string | null>(null);
+  const [resumedAgentSessionId, setResumedAgentSessionId] = useState<string | null>(null);
 
   // Diff tree grouping state
   const [groupByDirectory] = useAtom(diffTreeGroupByDirectoryAtom);
@@ -923,6 +925,14 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   // Derived values
   const isLoading = isProcessing;
   const sessionHasMessages = messages.length > 0;
+  const latestMessageAt = useMemo(() => {
+    let latest = 0;
+    for (const message of messages) {
+      const timestamp = new Date(message.createdAt).getTime();
+      if (Number.isFinite(timestamp)) latest = Math.max(latest, timestamp);
+    }
+    return latest || undefined;
+  }, [messages]);
 
   // claude-code-cli (NIM-806): "committed" = the user has started this CLI session.
   // True once it has any transcript message (a turn has run / a prompt was logged)
@@ -932,6 +942,20 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   // genuine `claude` process. Mirrors the backend's own "started session" gate
   // (shouldBlockStartedSessionProviderSwitch keys off messages.length > 0).
   const cliSessionCommitted = sessionHasMessages || startedCliSessionId === sessionId;
+  const agentResumeNeeded = isAgentProvider(provider)
+    && sessionHasMessages
+    && !isLoading
+    && requiresExplicitAgentResume(latestMessageAt)
+    && resumedAgentSessionId !== sessionId;
+  const cliResumeNeeded = isClaudeCliTerminalSession(provider) && agentResumeNeeded;
+
+  const handleResumeAgentSession = useCallback(() => {
+    setResumedAgentSessionId(sessionId);
+    if (isClaudeCliTerminalSession(provider)) {
+      setCliTerminalExpanded(true);
+      setCliTerminalUserCollapsed(false);
+    }
+  }, [sessionId, provider, setCliTerminalExpanded, setCliTerminalUserCollapsed]);
 
   // NIM-852: for a claude-code-cli session, detect whether the genuine `claude`
   // CLI is installed. Re-check when the session commits (a fresh install between
@@ -1047,7 +1071,8 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   }, [setDraftAttachments]);
 
   const handleQueue = useCallback(async (message: string) => {
-    if (!message.trim() || isQueueing) return;
+    const currentAttachments = store.get(sessionDraftAttachmentsAtom(sessionId)) ?? [];
+    if (!hasSendableAIInput(message, currentAttachments.length) || isQueueing) return;
     setIsQueueing(true);
 
     try {
@@ -1110,10 +1135,11 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     });
   }, [sessionId, provider, currentModel]);
 
-  const handleSend = useCallback(async () => {
+  const handleSend = useCallback(async (submittedMessage?: string) => {
     // Read draft state imperatively — we deliberately don't subscribe to
     // these atoms in SessionTranscript (see SessionAIInput).
-    const currentDraftInput = store.get(sessionDraftInputAtom(sessionId)) ?? '';
+    const currentDraftInput = submittedMessage ?? store.get(sessionDraftInputAtom(sessionId)) ?? '';
+    const attachments = store.get(sessionDraftAttachmentsAtom(sessionId)) ?? [];
 
     // The send wall: this event is the denominator, so it fires before every
     // guard below, including the CLI branch that returns without ever reaching
@@ -1135,7 +1161,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       sessionMode: toStableAnalyticsCategory(aiMode),
     });
 
-    if (!currentDraftInput.trim()) {
+    if (!hasSendableAIInput(currentDraftInput, attachments.length)) {
       blocked('empty_draft');
       return;
     }
@@ -1170,7 +1196,6 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         blocked('queued_cli_not_ready');
         return;
       }
-      const attachments = store.get(sessionDraftAttachmentsAtom(sessionId)) ?? [];
       setDraftInput('');
       setDraftAttachments([]);
       clearAIInputHistory(sessionId);
@@ -1210,8 +1235,6 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     }
 
     let message = currentDraftInput.trim();
-    const attachments = store.get(sessionDraftAttachmentsAtom(sessionId)) ?? [];
-
     // Intercept /plan command - strip it and switch to planning mode
     // Match "/plan" only when followed by whitespace or end of string (not "/planning" or "/planify")
     let overrideMode = aiMode;
@@ -1377,7 +1400,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       }
       setIsProcessing(false);
     }
-  }, [sessionId, sessionData, isLoading, getEffectiveDocumentContext, aiMode, workspacePath, setDraftInput, setDraftAttachments, setLastSubmitAt, resetHistory, updateSessionStore, handleQueue, setIsProcessing, messages, sessionHasMessages, startedCliSessionId, mode, onClearSession, onClearAgentSession, clearAIInputHistory, provider, recordClaudeActivity]);
+  }, [sessionId, sessionData, isLoading, getEffectiveDocumentContext, aiMode, workspacePath, setDraftInput, setDraftAttachments, setLastSubmitAt, resetHistory, updateSessionStore, handleQueue, setIsProcessing, messages, sessionHasMessages, startedCliSessionId, mode, onClearSession, onClearAgentSession, clearAIInputHistory, provider, recordClaudeActivity, agentResumeNeeded]);
 
   // Launch a sibling session from a `launch: new-session` action prompt.
   // Builds the originating-session mention prefix here (in the renderer) so the
@@ -1428,14 +1451,18 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     [workspacePath, sessionId]
   );
 
-  const handleCancel = useCallback(async () => {
+  const handleCancel = useCallback(async (draftFromInput?: string) => {
     try {
       if (isClaudeCliTerminalSession(provider)) {
-        // Escalating stop (NIM-814): Ctrl-C → Ctrl-C → SIGINT in the main
-        // process. Fire-and-forget — escalation can take a few seconds and the
-        // button must stay responsive to repeat presses.
-        void window.electronAPI.terminal.interruptClaudeCli(sessionId).catch((err) => {
-          console.error('[SessionTranscript] Failed to interrupt Claude CLI:', err);
+        const draft = draftFromInput ?? store.get(sessionDraftInputAtom(sessionId)) ?? '';
+        const attachments = store.get(sessionDraftAttachmentsAtom(sessionId)) ?? [];
+        await interruptClaudeCliWithDraft({
+          draft,
+          hasAttachments: attachments.length > 0,
+          queueDraft: handleQueue,
+          interrupt: async () => {
+            await window.electronAPI.terminal.interruptClaudeCli(sessionId);
+          },
         });
         recordClaudeActivity();
         return;
@@ -1447,12 +1474,27 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     } catch (error) {
       console.error('[SessionTranscript] Failed to cancel request:', error);
     }
-  }, [provider, sessionId, setIsProcessing, recordClaudeActivity]);
+  }, [provider, sessionId, setIsProcessing, recordClaudeActivity, handleQueue]);
 
   const handleFileClick = useCallback((filePath: string, location?: TranscriptFileLocation) => {
     const baseDir = sessionWorktreePath ?? workspacePath;
     onFileClick?.(resolveTranscriptClickPath(filePath, baseDir), location);
   }, [onFileClick, sessionWorktreePath, workspacePath]);
+
+  const copyFilePath = useSetAtom(copyFilePathAtom);
+  const resolveTranscriptFileActionPath = useCallback((filePath: string) => {
+    return resolveTranscriptClickPath(filePath, sessionWorktreePath ?? workspacePath);
+  }, [sessionWorktreePath, workspacePath]);
+  const handleOpenFileInDefaultApp = useCallback(async (filePath: string) => {
+    const resolvedPath = resolveTranscriptFileActionPath(filePath);
+    const result = await window.electronAPI.openInDefaultApp(resolvedPath);
+    if (!result.success) {
+      console.error('[SessionTranscript] Failed to open file in default app:', result.error);
+    }
+  }, [resolveTranscriptFileActionPath]);
+  const handleCopyFilePath = useCallback((filePath: string) => {
+    copyFilePath(resolveTranscriptFileActionPath(filePath));
+  }, [copyFilePath, resolveTranscriptFileActionPath]);
 
   const setRequestOpenSession = useSetAtom(requestOpenSessionAtom);
   const handleOpenSession = useCallback((targetSessionId: string) => {
@@ -2592,6 +2634,8 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
             isProcessing={isLoading}
             hasPendingInteractivePrompt={hasPendingInteractivePrompt}
             onFileClick={handleFileClick}
+            onOpenFileInDefaultApp={handleOpenFileInDefaultApp}
+            onCopyFilePath={handleCopyFilePath}
             onOpenSession={handleOpenSession}
             hideSidebar={hideSidebar || mode === 'chat'}
             showFloatingActions={mode === 'agent'}
@@ -2702,31 +2746,60 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
               }}
             />
           )}
-          <button
-            type="button"
-            className="claude-cli-terminal-drawer-toggle"
-            onClick={handleToggleCliTerminal}
+          <div
+            className="claude-cli-terminal-drawer-header"
             style={{
               display: 'flex',
               alignItems: 'center',
-              gap: 6,
-              padding: '4px 8px',
               background: 'var(--nim-bg-secondary)',
-              border: 'none',
               borderBottom: cliTerminalExpanded ? '1px solid var(--nim-border)' : 'none',
-              color: 'var(--nim-text-muted)',
-              fontSize: 11,
-              cursor: 'pointer',
-              textAlign: 'left',
               flex: '0 0 auto',
             }}
-            title={cliTerminalExpanded ? 'Collapse raw terminal' : 'Expand raw terminal'}
           >
-            <span style={{ transform: cliTerminalExpanded ? 'rotate(90deg)' : 'none', transition: 'transform 0.1s' }}>
-              ▶
-            </span>
-            <span>Raw terminal</span>
-          </button>
+            <button
+              type="button"
+              className="claude-cli-terminal-drawer-toggle"
+              onClick={handleToggleCliTerminal}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '4px 8px',
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--nim-text-muted)',
+                fontSize: 11,
+                cursor: 'pointer',
+                textAlign: 'left',
+                flex: 1,
+              }}
+              title={cliTerminalExpanded ? 'Collapse raw terminal' : 'Expand raw terminal'}
+            >
+              <span style={{ transform: cliTerminalExpanded ? 'rotate(90deg)' : 'none', transition: 'transform 0.1s' }}>
+                ▶
+              </span>
+              <span>Raw terminal</span>
+            </button>
+            {cliResumeNeeded && (
+              <button
+                type="button"
+                className="claude-cli-resume-button"
+                onClick={handleResumeAgentSession}
+                style={{
+                  marginRight: 8,
+                  padding: '2px 7px',
+                  border: '1px solid var(--nim-border)',
+                  borderRadius: 4,
+                  background: 'var(--nim-bg-primary)',
+                  color: 'var(--nim-text-primary)',
+                  fontSize: 11,
+                  cursor: 'pointer',
+                }}
+              >
+                Resume Agent
+              </button>
+            )}
+          </div>
           {/* Keep the strip mounted always (PTY lifecycle); hide only its body when
               collapsed. The strip observes the always-on-screen drawer root
               (cliTerminalDrawerRef), so the CLI still spawns while collapsed. */}
@@ -2745,6 +2818,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
               model={currentModel ?? undefined}
               focusNonce={cliTerminalFocusNonce}
               observeRef={cliTerminalDrawerRef}
+              launchRequested={!cliResumeNeeded}
             />
           </div>
         </div>
@@ -2780,6 +2854,40 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
 
       {/* Note: All interactive prompts (ToolPermission, ExitPlanMode, AskUserQuestion) use inline widgets in transcript */}
 
+      {agentResumeNeeded && !isClaudeCliTerminalSession(provider) && (
+        <div
+          className="agent-resume-gate"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '8px 12px',
+            borderTop: '1px solid var(--nim-border)',
+            background: 'var(--nim-bg-secondary)',
+            color: 'var(--nim-text-muted)',
+            fontSize: 12,
+          }}
+        >
+          <span>This agent has been idle for over an hour.</span>
+          <button
+            type="button"
+            className="agent-resume-button"
+            onClick={handleResumeAgentSession}
+            style={{
+              marginLeft: 'auto',
+              padding: '4px 8px',
+              border: '1px solid var(--nim-border)',
+              borderRadius: 4,
+              background: 'var(--nim-bg-primary)',
+              color: 'var(--nim-text-primary)',
+              cursor: 'pointer',
+            }}
+          >
+            Resume Agent
+          </button>
+        </div>
+      )}
+
       {/* Input area — wrapped so the draftInput subscription doesn't
           re-render the entire SessionTranscript on every keystroke. */}
       <SessionAIInput
@@ -2787,6 +2895,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         testId={mode === 'chat' ? 'files-mode-chat-input' : 'agent-mode-chat-input'}
         onSend={handleSend}
         onCancel={handleCancel}
+        disabled={agentResumeNeeded}
         isLoading={isLoading}
         workspacePath={workspacePath}
         sessionId={sessionId}
@@ -2796,7 +2905,9 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         enableSlashCommands={enableSlashCommands}
         onNavigateHistory={enableHistoryNavigation ? handleNavigateHistory : undefined}
         placeholder={
-          mode === 'chat'
+          cliResumeNeeded
+            ? 'Resume Agent to continue this session'
+            : mode === 'chat'
             ? "Ask a question. @ for files, @@ for sessions, / for commands"
             : enableSlashCommands
               ? "Type your message... (Enter to send, Shift+Enter for new line, @ for files, @@ for sessions, / for commands)"

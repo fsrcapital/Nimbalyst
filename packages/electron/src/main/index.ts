@@ -33,6 +33,7 @@ import { setSafeModeSessionStateProtection } from './session/safeModeSessionStat
 import { isSafeModeArgument } from './session/startupSafeMode';
 import { getRestartSignalPath } from './utils/appPaths';
 import { planProtocolRegistration } from './utils/protocolRegistration';
+import { planWindowsNotificationIdentity, registerWindowsNotificationIdentity } from './utils/windowsNotificationIdentity';
 import {
     dispatchAppActionLink,
     type AppAction,
@@ -53,7 +54,7 @@ import { registerWindowChromeHandlers } from './ipc/WindowChromeHandlers';
 import { registerEditorStateHandlers } from './ipc/EditorStateHandlers';
 import { registerHistoryHandlers } from './ipc/HistoryHandlers';
 import { registerSessionHandlers } from './ipc/SessionHandlers';
-import { registerSessionStateHandlers, shutdownSessionStateHandlers, hasActiveStreamingSessions } from './ipc/SessionStateHandlers';
+import { registerSessionStateHandlers, shutdownSessionStateHandlers, hasActiveStreamingSessions, isSessionTurnRunning } from './ipc/SessionStateHandlers';
 import { registerAttachmentHandlers } from './ipc/AttachmentHandlers';
 import { registerThemeHandlers } from './ipc/ThemeHandlers';
 import { registerWorkspaceWatcherHandlers } from './file/WorkspaceWatcher';
@@ -177,7 +178,7 @@ import {
 } from './services/attachments/attachmentStagingRoot';
 import { cliManager } from './services/CLIManager';
 import { initEnhancedPath, getEnhancedPath, getShellEnvironment } from './services/shellEnvironment';
-import { registerWorkspaceWindow, registerExtensionTools, shutdownHttpServer, startMcpHttpServer, updateDocumentState, getActiveExtensionShortNames } from './mcp/httpServer';
+import { registerWorkspaceWindow, registerExtensionTools, setRemoteGatewaySessionCanceller, shutdownHttpServer, startMcpHttpServer, updateDocumentState, getActiveExtensionShortNames } from './mcp/httpServer';
 import { writeMcpEndpointDescriptor, removeMcpEndpointDescriptor, type EndpointWorkspace } from './mcp/mcpEndpointDescriptor';
 import {
   WorkspaceBackendLifecycle,
@@ -213,6 +214,7 @@ import { configureUsageLimitAutoResume } from './services/ai/usageLimitAutoResum
 import { getSettingsService } from './services/SettingsService';
 import { getPendingSubmissionStore, getSessionWakeupsStore, repositoryManager } from './services/RepositoryManager';
 import { recoverPendingSubmissionsOnBoot } from './services/ai/pendingSubmissions';
+import { SessionCacheWarmScheduler } from './services/SessionCacheWarmScheduler';
 import { ExtensionDevService } from './services/ExtensionDevService';
 import { MetaAgentService } from './services/MetaAgentService';
 import { notificationService } from './services/NotificationService';
@@ -398,9 +400,24 @@ if (process.env.ELECTRON_RUN_AS_NODE === '1' && process.platform === 'darwin') {
   }
 }
 
-// Windows notifications require a stable AppUserModelID.
-if (process.platform === 'win32') {
-  app.setAppUserModelId('com.nimbalyst.electron');
+// Windows toast activation uses the Start Menu shortcut matching this ID.
+// A generic Electron shortcut launches electron.exe without our app argument.
+const windowsNotificationPlan = process.platform === 'win32'
+    ? planWindowsNotificationIdentity({
+        isDefaultApp: !!process.defaultApp,
+        entryPath: path.resolve(process.argv[1] || app.getAppPath()),
+        execPath: process.execPath,
+        appDataPath: process.env.APPDATA || app.getPath('appData'),
+        workingDirectory: process.cwd(),
+        customUserDataDir: process.env.NIMBALYST_USER_DATA_DIR ||
+            process.argv.find(arg => arg.startsWith('--user-data-dir='))?.slice('--user-data-dir='.length),
+    })
+    : null;
+if (windowsNotificationPlan) {
+    app.setAppUserModelId(windowsNotificationPlan.appId);
+    if (windowsNotificationPlan.toastActivatorClsid) {
+        app.setToastActivatorCLSID(windowsNotificationPlan.toastActivatorClsid);
+    }
 }
 
 // Issue #146: register the `nim-asset://` scheme as standard/secure BEFORE
@@ -506,8 +523,11 @@ async function checkForRestartContinuation(aiService: AIService): Promise<void> 
 
         logger.main.info(`[RestartContinuation] Found continuation for ${sessionIds.length} session(s), queueing continuation prompts`);
 
-        // Queue continuation prompts for all sessions
+        // Queue continuation prompts for all sessions. These are the one
+        // intentional exception to boot quarantine: /restart explicitly asked
+        // Nimbalyst to continue the focused running session after relaunch.
         const { getQueuedPromptsStore } = await import('./services/RepositoryManager');
+        const { AISessionsRepository } = await import('@nimbalyst/runtime/storage/repositories/AISessionsRepository');
         const queuedPromptsStore = getQueuedPromptsStore();
 
         let successCount = 0;
@@ -515,11 +535,17 @@ async function checkForRestartContinuation(aiService: AIService): Promise<void> 
 
         for (const sessionId of sessionIds) {
             try {
+                const session = await AISessionsRepository.get(sessionId);
+                if (!session?.workspacePath) {
+                    throw new Error(`Session ${sessionId} has no workspace path for restart continuation`);
+                }
                 await queuedPromptsStore.create({
                     id: `restart-continuation-${sessionId}-${Date.now()}`,
                     sessionId,
-                    prompt: 'Nimbalyst has restarted. Please continue with your work.'
+                    prompt: 'Nimbalyst has restarted. Please continue with your work.',
+                    documentContext: { promptOrigin: 'restart_continuation' },
                 });
+                aiService.requestQueueDrive(sessionId, session.workspacePath, 'restart-continuation');
                 successCount++;
                 logger.main.info(`[RestartContinuation] Queued continuation prompt for session ${sessionId}`);
             } catch (error) {
@@ -1513,6 +1539,21 @@ BrowserWindow.prototype.focus = function(this: BrowserWindow) {
 app.whenReady().then(ownerOnly('app initialisation', async () => {
     workspaceBackendLifecycle.observeModuleStarts();
     checkpoint('app-ready');
+
+    if (windowsNotificationPlan?.shortcut) {
+        try {
+            const registered = registerWindowsNotificationIdentity(windowsNotificationPlan, {
+                setAppUserModelId: id => app.setAppUserModelId(id),
+                setToastActivatorCLSID: id => app.setToastActivatorCLSID(id),
+                mkdir: directory => { fs.mkdirSync(directory, { recursive: true }); },
+                exists: shortcutPath => fs.existsSync(shortcutPath),
+                writeShortcutLink: (shortcutPath, operation, details) => shell.writeShortcutLink(shortcutPath, operation, details),
+            });
+            if (!registered) logger.main.warn('[Notifications] Could not register the Windows toast shortcut');
+        } catch (error) {
+            logger.main.warn('[Notifications] Could not register the Windows toast shortcut:', error);
+        }
+    }
 
     // Windows opened from here on are revealed without activating; the app is
     // foregrounded exactly once, after the last of them is on screen.
@@ -2641,6 +2682,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
         throw new Error('AI session store unavailable after database initialization');
     }
     aiService = new AIService(runtimeSessionStore);
+    setRemoteGatewaySessionCanceller((sessionId) => aiService!.cancelSessionRequest(sessionId));
     markEnd('ai-service-init');
 
     // Recovery sweep: any queued_prompts row that was 'executing' when the
@@ -2669,21 +2711,16 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
 
     await recoverPendingSubmissionsOnBoot(getPendingSubmissionStore());
 
-    // Check for pending restart continuations and queue continuation prompts
-    await checkForRestartContinuation(aiService);
-
-    // The boot sweep normalizes rows to 'pending' but claims none of them, and
-    // restart continuation only queues — before this, both sat there until the
-    // user happened to open the session's transcript (#962). Hand every session
-    // with pending rows to the queue driver, which defers until a window for
-    // that workspace exists. Exactly-once is still the store's atomic claim.
+    // Recover durable agent reports and quarantine other pre-restart prompts.
     try {
       const { getQueuedPromptsStore } = await import('./services/RepositoryManager');
       const { driveStrandedQueuesOnBoot } = await import('./services/ai/bootQueueRecovery');
-      const { AISessionsRepository } = await import('@nimbalyst/runtime/storage/repositories/AISessionsRepository');
       const bootAiService = aiService;
       await driveStrandedQueuesOnBoot({
         listSessionIdsWithPending: () => getQueuedPromptsStore().listSessionIdsWithPending(),
+        failPendingExceptAgentReports: (sessionId, errorMessage) =>
+          getQueuedPromptsStore().failAllPendingForSession(sessionId, errorMessage, { keepAgentReports: true }),
+        hasPending: async (sessionId) => (await getQueuedPromptsStore().listPending(sessionId)).length > 0,
         getWorkspacePath: async (sessionId) => (await AISessionsRepository.get(sessionId))?.workspacePath,
         requestDrive: (sessionId, workspacePath) =>
           bootAiService.requestQueueDrive(sessionId, workspacePath, 'boot-recovery'),
@@ -2693,6 +2730,11 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     } catch (recoveryErr) {
       logger.main.error('[Main] Boot queue recovery failed:', recoveryErr);
     }
+
+    // /restart is an explicit request to continue the focused running session.
+    // Queue it only after quarantining prompts inherited from the prior app run
+    // so it cannot be mistaken for stale work.
+    await checkForRestartContinuation(aiService);
 
     try {
       await startAgentMentionDispatchService(aiService);
@@ -2739,7 +2781,11 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     }
 
     try {
-        const result = await startMcpHttpServer(3456);
+        // The remote command center reaches this gateway over Tailscale in
+        // installed builds. Keep 3457 as the shared default with dev:user2;
+        // both values remain overridable for local development.
+        const configuredMcpPort = Number.parseInt(process.env.NIMBALYST_MCP_PORT ?? '3457', 10);
+        const result = await startMcpHttpServer(Number.isFinite(configuredMcpPort) ? configuredMcpPort : 3457);
         mcpHttpServer = result.httpServer;
         logger.mcp.info('MCP SSE server started on port', result.port);
 
@@ -2903,6 +2949,34 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
         });
     } catch (error) {
         logger.mcp.error('Failed to start session wakeup scheduler:', error);
+    }
+    try {
+        SessionCacheWarmScheduler.getInstance().configure({
+            loadSession: (sessionId) => AISessionsRepository.get(sessionId),
+            updateMetadata: (sessionId, metadata) => AISessionsRepository.updateMetadata(sessionId, { metadata: { ...metadata } }),
+            isSessionTurnRunning,
+            executor: async ({ sessionId, workspacePath }) => {
+                if (!aiService) return { triggered: false };
+                await aiService.queuePromptForSession(
+                    sessionId,
+                    'Automatic prompt-cache keepalive. Do not inspect files or perform work. Reply with exactly: Cache kept warm.',
+                    undefined,
+                    {
+                        promptOrigin: 'cache_warm',
+                        promptProvenance: { actor: 'system', origin: 'automation' },
+                    },
+                );
+                const outcome = await aiService.driveQueuedPrompts(sessionId, workspacePath, 'wakeup');
+                return { triggered: outcome.kind !== 'failed' };
+            },
+            broadcastChanged: (sessionId, view) => {
+                for (const window of BrowserWindow.getAllWindows()) {
+                    if (!window.isDestroyed()) window.webContents.send('sessions:session-updated', sessionId, view);
+                }
+            },
+        });
+    } catch (error) {
+        logger.mcp.error('Failed to configure session cache warming:', error);
     }
     markEnd('mcp-servers');
 
@@ -3725,6 +3799,7 @@ app.on('before-quit', ownerOnly('quit cleanup', async (event) => {
     try {
         // Stop session wakeup scheduler (clears timer; rows in DB persist for next launch)
         SessionWakeupScheduler.getInstance().stop();
+        SessionCacheWarmScheduler.getInstance().stop();
     } catch (error) {
         console.error('[QUIT] Error stopping session wakeup scheduler:', error);
     }

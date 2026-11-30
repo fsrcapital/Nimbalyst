@@ -28,6 +28,8 @@ export interface TranscriptToolShared {
   workspacePath?: string;
   readFile?: (filePath: string) => Promise<{ success: boolean; content?: string; error?: string }>;
   onOpenFile?: (filePath: string, location?: TranscriptFileLocation) => void;
+  onOpenFileInDefaultApp?: (filePath: string) => void;
+  onCopyFilePath?: (filePath: string) => void;
   onOpenSession?: (sessionId: string) => void;
   renderEmbeddedFile?: (params: { filePath: string; defaultExpanded?: boolean }) => React.ReactNode;
   canEmbedFile?: (filePath: string) => boolean;

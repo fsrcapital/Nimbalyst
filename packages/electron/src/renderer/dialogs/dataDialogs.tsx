@@ -15,6 +15,7 @@ import { SessionImportDialog } from '../components/AgenticCoding/SessionImportDi
 import { BlitzDialog } from '../components/BlitzDialog/BlitzDialog';
 import { DIALOG_IDS } from './registry';
 import { registerConfirmDialog } from './confirmDialogRegistration';
+import { registerBrowserHttpAuthDialog } from './browserHttpAuthDialog';
 import { store } from '@nimbalyst/runtime/store';
 import { refreshSessionListAtom } from '../store/atoms/sessions';
 
@@ -164,6 +165,7 @@ export function registerDataDialogs() {
   });
 
   registerConfirmDialog();
+  registerBrowserHttpAuthDialog();
 
   registerDialog<SessionImportData>({
     id: DIALOG_IDS.SESSION_IMPORT,

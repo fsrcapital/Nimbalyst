@@ -87,3 +87,15 @@ export function matchesSessionListPhases(
   const phase = getEffectiveSessionPhase(session, registry);
   return !phase || !hiddenPhases.includes(phase as SessionPhase);
 }
+
+/** Keep delegated sessions visible until the user hides them, like other list filters. */
+export const showDelegatedSessionsAtom = atom(true);
+
+/** Use registry metadata for lightweight search results and cached group children. */
+export function matchesSessionListDelegation(
+  session: Pick<SessionMeta, 'id' | 'createdBySessionId'>,
+  showDelegated: boolean,
+  registry: ReadonlyMap<string, SessionMeta>,
+): boolean {
+  return showDelegated || !(registry.get(session.id) ?? session).createdBySessionId;
+}

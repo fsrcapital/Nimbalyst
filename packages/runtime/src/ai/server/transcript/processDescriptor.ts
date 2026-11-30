@@ -8,7 +8,7 @@
  */
 
 import type { TranscriptWriter } from './TranscriptWriter';
-import type { ITranscriptEventStore, TranscriptEvent } from './types';
+import type { ITranscriptEventStore, ToolCallPayload, TranscriptEvent } from './types';
 import type { CanonicalEventDescriptor } from './parsers/IRawMessageParser';
 import type { RawMessage } from './TranscriptTransformer';
 import { reconcileClaudeCommitProposal, reconcileCodexCommitProposal } from './reconcileCodexCommitProposal';
@@ -31,6 +31,8 @@ export function stampPromptSource(desc: CanonicalEventDescriptor, msg: Pick<RawM
   if (typeof origin === 'string' && origin) desc.promptOrigin = origin;
   return desc;
 }
+import { parseCodexToolLookupId } from '../toolLookupIds';
+import { stripMcpPrefix } from '../interactivePromptTools';
 
 function isActiveToolCallEvent(event: TranscriptEvent): boolean {
   const payload = event.payload as Record<string, unknown>;
@@ -144,6 +146,24 @@ export async function processDescriptor(
           // earlier batch.
           const existing = await store.findByProviderToolCallId(desc.providerToolCallId, sessionId);
           if (existing && (isDuplicateToolStart(existing, desc.toolName) || isSynthetic)) {
+            toolEventIds.set(desc.providerToolCallId, existing.id);
+            return null;
+          }
+        }
+
+        // Mobile's durable prompt row and the provider observation can mint
+        // different synthetic IDs for one call. Correlate only active questions
+        // by raw ID, then retain the second ID so later batches (including
+        // repeated completion notifications) update the original widget.
+        const rawId = parseCodexToolLookupId(desc.providerToolCallId)?.itemId;
+        const toolName = stripMcpPrefix(desc.toolName);
+        if (rawId && ['AskUserQuestion', 'PromptForUserInput', 'RequestUserInput'].includes(toolName)) {
+          const existing = await store.findActiveToolCallByRawProviderId(rawId, sessionId);
+          const payload = existing?.payload as unknown as ToolCallPayload | undefined;
+          if (existing && payload && stripMcpPrefix(payload.toolName) === toolName) {
+            await store.mergeEventPayload(existing.id, {
+              providerToolCallAliases: [...new Set([...(payload.providerToolCallAliases ?? []), desc.providerToolCallId])],
+            });
             toolEventIds.set(desc.providerToolCallId, existing.id);
             return null;
           }

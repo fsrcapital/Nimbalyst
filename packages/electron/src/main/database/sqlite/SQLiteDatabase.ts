@@ -56,6 +56,7 @@ export interface QueryResult<T = unknown> {
 }
 
 export class SQLiteDatabase {
+  readonly dialect = 'sqlite' as const;
   private db: SqliteDatabaseHandle | null = null;
   private coordinator: WriteCoordinator | null = null;
   private instrumentation: DatabaseInstrumentation;

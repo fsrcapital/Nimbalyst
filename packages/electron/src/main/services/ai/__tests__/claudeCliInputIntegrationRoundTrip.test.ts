@@ -12,8 +12,8 @@
  * specifically so they unit-test without electron / a PTY / a DB.
  *
  * Coverage:
- *   1. Immediate send with an image attachment — PTY gets `<prompt> <path>`
- *      then a separate Enter; the persisted user row carries the CLEAN prompt
+ *   1. Immediate send with an image attachment — PTY gets `<prompt> <path>`,
+ *      a typed boundary, then Enter; the persisted user row carries the CLEAN prompt
  *      (NOT the path-augmented PTY text) + attachment chips in metadata;
  *      analytics flags the attachment.
  *   2. Faithful projection — the captured row projects through the REAL parser
@@ -173,9 +173,10 @@ describe('claude-code-cli input integration round-trip (attachments + queued pro
     expect(result.submitted).toBe(true);
 
     // PTY: the composed line (prompt + inline path), bracketed-paste wrapped,
-    // then a SEPARATE Enter.
+    // then a typed boundary and a SEPARATE Enter.
     expect(pipe.ptyWrites).toEqual([
       ['s', pasted('look at this /tmp/shot.png')],
+      ['s', ' '],
       ['s', '\r'],
     ]);
 
@@ -242,6 +243,7 @@ describe('claude-code-cli input integration round-trip (attachments + queued pro
     expect(result.submitted).toBe(true);
     expect(pipe.ptyWrites).toEqual([
       ['s', pasted('/tmp/only.png')],
+      ['s', ' '],
       ['s', '\r'],
     ]);
 
@@ -279,6 +281,7 @@ describe('claude-code-cli input integration round-trip (attachments + queued pro
     expect(store.items.find((i) => i.id === 'q1')?.status).toBe('completed');
     expect(pipe.ptyWrites).toEqual([
       ['s', pasted('first /tmp/a.png')],
+      ['s', ' '],
       ['s', '\r'],
     ]);
     expect(pipe.rows).toHaveLength(1);
@@ -292,7 +295,7 @@ describe('claude-code-cli input integration round-trip (attachments + queued pro
     );
     expect(flushed2).toBe(true);
     expect(store.items.find((i) => i.id === 'q2')?.status).toBe('completed');
-    expect(pipe.ptyWrites.slice(2)).toEqual([
+    expect(pipe.ptyWrites.slice(3)).toEqual([
       ['s', pasted('second')],
       ['s', '\r'],
     ]);
