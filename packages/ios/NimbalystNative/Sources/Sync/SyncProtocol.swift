@@ -91,6 +91,10 @@ struct ClientMetadata: Codable {
     /// The desktop lists the session but withholds its transcript because its
     /// project is not enabled for sync. Absent means false.
     var transcriptSyncDisabled: Bool?
+    var myNotes: String?
+    var nextAction: String?
+    var waitingOn: String?
+    var attentionReasons: [String]?
 }
 
 /// A project entry as received from the server (encrypted fields).

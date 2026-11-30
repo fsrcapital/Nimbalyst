@@ -369,6 +369,10 @@ data class ClientMetadata(
      * project is not enabled for sync. Absent means false.
      */
     val transcriptSyncDisabled: Boolean? = null,
+    val myNotes: String? = null,
+    val nextAction: String? = null,
+    val waitingOn: String? = null,
+    val attentionReasons: List<String>? = null,
 )
 
 data class ContextInfo(

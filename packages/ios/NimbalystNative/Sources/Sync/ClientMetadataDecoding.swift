@@ -29,6 +29,7 @@ struct ClientMetadataDecoding {
 
         private enum Key: String, CodingKey {
             case currentContext, hasPendingPrompt, phase, tags, draftInput, draftUpdatedAt, hasBeenNamed, transcriptSyncDisabled
+            case myNotes, nextAction, waitingOn, attentionReasons
         }
 
         init(from decoder: Decoder) throws {
@@ -58,7 +59,11 @@ struct ClientMetadataDecoding {
                 draftInput: value(.draftInput, as: String.self),
                 draftUpdatedAt: value(.draftUpdatedAt, as: Int.self),
                 hasBeenNamed: flag(.hasBeenNamed),
-                transcriptSyncDisabled: flag(.transcriptSyncDisabled)
+                transcriptSyncDisabled: flag(.transcriptSyncDisabled),
+                myNotes: value(.myNotes, as: String.self),
+                nextAction: value(.nextAction, as: String.self),
+                waitingOn: value(.waitingOn, as: String.self),
+                attentionReasons: value(.attentionReasons, as: [String].self)
             )
             result = ClientMetadataDecoding(metadata: metadata, unreadableFields: unreadable)
         }
