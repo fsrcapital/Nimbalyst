@@ -1,5 +1,6 @@
 // @vitest-environment node
 
+import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -18,13 +19,14 @@ describe('remote gateway workspace authorization', () => {
   });
 
   it('lists only independently authorized Web App projects', () => {
+    const workspacePath = path.resolve('Code', 'Nimbalyst');
     mocks.getWebAppAccessConfig.mockReturnValue({
-      enabledProjects: ['C:\\Code\\Nimbalyst', 'C:\\Code\\Nimbalyst'],
+      enabledProjects: [workspacePath, workspacePath],
       preventSleepMode: 'off',
     });
 
     expect(listRemoteGatewayWorkspaces()).toEqual([
-      { path: 'C:\\Code\\Nimbalyst', name: 'Nimbalyst' },
+      { path: workspacePath, name: 'Nimbalyst' },
     ]);
     expect(mocks.getWebAppAccessConfig).toHaveBeenCalledOnce();
   });
