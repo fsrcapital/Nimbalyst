@@ -159,6 +159,17 @@ The collaboration sync server (talked to at `wss://sync.nimbalyst.com`) is a sep
 
 For deeper architecture and contributor guidance, see [CLAUDE.md](./CLAUDE.md) and the docs under [`docs/`](./docs). For contribution rules and the DCO sign-off requirement, see [CONTRIBUTING.md](./CONTRIBUTING.md).
 
+### Windows Local Build
+
+After installing dependencies, use [LaunchNimbalystLocal.ps1](./LaunchNimbalystLocal.ps1) from two Windows shortcuts. The table shows the equivalent PowerShell commands from the repository root.
+
+| Shortcut | Command | When to use it |
+| --- | --- | --- |
+| **Nimbalyst Local** | `powershell.exe -NoExit -NoProfile -ExecutionPolicy Bypass -File ".\LaunchNimbalystLocal.ps1"` | Open the existing build. Use this for daily launches and the taskbar pin. |
+| **Rebuild Nimbalyst Local** | `powershell.exe -NoExit -NoProfile -ExecutionPolicy Bypass -File ".\LaunchNimbalystLocal.ps1" -BuildOnly` | Build the app and extensions once after code or dependency changes, then open **Nimbalyst Local**. |
+
+When creating shortcuts, use the full path to the script in each target. Quit any running Nimbalyst instance before rebuilding. The local and installed apps share the same Nimbalyst data by default.
+
 ## Community
 
 - [Documentation](https://docs.nimbalyst.com/) — watch videos and read the docs
