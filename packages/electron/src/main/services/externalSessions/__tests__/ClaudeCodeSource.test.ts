@@ -10,7 +10,7 @@ import { entryToMessage } from "../claudeCodeImportCodec";
 vi.mock("node:fs/promises", { spy: true });
 let dir: string;
 let source: ClaudeCodeSource;
-const cwd = "/workspace/a.b";
+const cwd = path.resolve("/workspace/a.b");
 const timestamp = "2026-09-14T10:00:00.000Z";
 const entry = (uuid: string, content: unknown = "hello") => ({
   type: "user",
@@ -75,6 +75,43 @@ it("discovers log-verified parent and late sidecar files, reuses the manual code
   await fs.appendFile(file, JSON.stringify(entry("u2", "again")) + "\n");
   expect((await source.readSince(ref, main.cursor)).messages).toHaveLength(1);
 });
+it("follows a session whose shell cwd moves after launch, including its sidecars", async () => {
+  // Claude Code records the agent shell's current directory on every entry;
+  // only the launch cwd (and its encoded directory) scopes the session.
+  const file = path.join(dir, encodeWorkspaceDir(cwd), "parent.jsonl");
+  await write(file, [
+    entry("u1"),
+    { ...entry("u2"), cwd: `${cwd}/packages/app` },
+    { ...entry("u3"), cwd: "/workspace/sibling-repo" },
+  ]);
+  const sidecar = path.join(
+    dir,
+    encodeWorkspaceDir(cwd),
+    "parent/subagents/agent-agent1.jsonl"
+  );
+  await write(sidecar, [
+    {
+      ...entry("s1"),
+      cwd: "/workspace/sibling-repo",
+      agentId: "agent1",
+      isSidechain: true,
+    },
+  ]);
+  const refs = await source.discover(cwd);
+  const ref = refs.find((r) => !r.parentToolUseId)!;
+  const subref = refs.find((r) => r.parentToolUseId === "agent1")!;
+  expect(ref).toMatchObject({ workspacePath: cwd, filePath: file });
+  expect(subref).toMatchObject({ workspacePath: cwd, filePath: sidecar });
+  const main = await source.readSince(ref, null);
+  expect(main.messages).toHaveLength(3);
+  await fs.appendFile(
+    file,
+    JSON.stringify({ ...entry("u4"), cwd: "/elsewhere" }) + "\n"
+  );
+  expect((await source.readSince(ref, main.cursor)).messages).toHaveLength(1);
+  expect((await source.readSince(subref, null)).messages).toHaveLength(1);
+});
+
 it("rejects cwd encoding collisions, forged references and symlinks outside the source root", async () => {
   const file = path.join(dir, encodeWorkspaceDir(cwd), "parent.jsonl");
   await write(file, [{ ...entry("u1"), cwd: "/workspace/a-b" }]);
@@ -169,7 +206,7 @@ it("does not overwrite a later AI title with the header prompt fallback on subse
   expect(later.title).toBe("Chosen title");
 });
 
-it("inherits missing sidecar cwd only from a verified parent and rejects explicit scope or identity conflicts", async () => {
+it("inherits sidecar cwd only from a verified parent and rejects malformed cwd or identity conflicts", async () => {
   const parent = path.join(dir, encodeWorkspaceDir(cwd), "parent.jsonl");
   const sidecar = path.join(
     dir,
@@ -207,7 +244,6 @@ it("inherits missing sidecar cwd only from a verified parent and rejects explici
     message: assistant.message,
   });
   for (const conflict of [
-    { cwd: "/workspace/a-b" },
     { cwd: null },
     { sessionId: "other" },
     { agentId: "other" },
@@ -434,4 +470,61 @@ it("pairs initial first-prompt titles with fallback provenance", async () => {
     title: "Initial request...",
     titleKind: "fallback",
   });
+});
+
+it("imports the conversation when /rename was the first command (#1826)", async () => {
+  // The root entry (parentUuid null) is a CLI `system` local_command entry,
+  // followed by an isMeta user reminder; the real conversation chains after.
+  const file = path.join(dir, encodeWorkspaceDir(cwd), "parent.jsonl");
+  await write(file, [
+    {
+      parentUuid: null,
+      isSidechain: false,
+      type: "system",
+      subtype: "local_command",
+      content:
+        "<local-command-stdout>Session renamed to: My Session</local-command-stdout>",
+      commandRun: { command: "rename", args: "My Session" },
+      level: "info",
+      sessionId: "parent",
+      cwd,
+      timestamp,
+      uuid: "sys1",
+    },
+    {
+      parentUuid: "sys1",
+      isSidechain: false,
+      isMeta: true,
+      type: "user",
+      sessionId: "parent",
+      cwd,
+      timestamp,
+      uuid: "meta1",
+      message: {
+        role: "user",
+        content:
+          "<system-reminder>The session is named My Session</system-reminder>",
+      },
+    },
+    { ...entry("u1", "real prompt"), parentUuid: "meta1" },
+    {
+      parentUuid: "u1",
+      type: "assistant",
+      sessionId: "parent",
+      cwd,
+      timestamp,
+      uuid: "a1",
+      message: {
+        role: "assistant",
+        model: "claude-opus-4-7",
+        content: [{ type: "text", text: "answer" }],
+      },
+    },
+  ]);
+  const [ref] = await source.discover(cwd);
+  expect(ref).toMatchObject({ externalId: "parent", title: "real prompt..." });
+  const read = await source.readSince(ref, null);
+  const bodies = read.messages.map((m) => JSON.parse(m.content));
+  expect(bodies.some((b) => b.prompt === "real prompt")).toBe(true);
+  expect(bodies.some((b) => b.type === "assistant")).toBe(true);
 });

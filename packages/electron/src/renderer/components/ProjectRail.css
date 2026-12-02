@@ -9,12 +9,25 @@
   gap: 8px;
   background-color: var(--nim-bg-secondary, #1a1a1a);
   border-right: 1px solid var(--nim-border, rgba(255, 255, 255, 0.06));
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden;
   -webkit-app-region: no-drag;
 }
 
+.project-rail-projects {
+  flex: 1;
+  min-height: 0;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
 .project-rail-item {
+  flex-shrink: 0;
   /*
    * --rail-item-accent is set inline per project (see ProjectRail.tsx:
    * style={{ '--rail-item-accent': accentColor }}). It comes from
@@ -47,31 +60,33 @@
   border: 1.5px solid transparent;
   padding: 0;
   transition: border-radius 150ms ease, background-color 150ms ease,
-    border-color 150ms ease, color 150ms ease, transform 150ms ease;
+    border-color 150ms ease, color 150ms ease, transform 150ms ease,
+    opacity 150ms ease;
+}
+
+/* The selected project fills with its color and gets a soft halo in that
+ * color; the other projects dim until hovered or focused. Hover only undims,
+ * so it never looks like selection. The badge is outside the button, so it
+ * stays at full strength on every project. */
+.project-rail-item:not(.is-active) .project-rail-item-main {
+  opacity: 0.5;
+}
+
+.project-rail-item:not(.is-active) .project-rail-item-main:hover,
+.project-rail-item:not(.is-active) .project-rail-item-main:focus-visible {
+  opacity: 1;
 }
 
 .project-rail-item-main:hover {
   border-radius: 14px;
-  background-color: var(--rail-item-accent, var(--nim-primary, #3b82f6));
-  color: #ffffff;
 }
 
 .project-rail-item.is-active .project-rail-item-main {
   border-radius: 14px;
   background-color: var(--rail-item-accent, var(--nim-primary, #3b82f6));
-  color: #ffffff;
+  color: var(--rail-item-foreground, #ffffff);
   border-color: transparent;
-}
-
-.project-rail-item.is-active::before {
-  content: '';
-  position: absolute;
-  left: -10px;
-  top: 8px;
-  bottom: 8px;
-  width: 4px;
-  border-radius: 0 4px 4px 0;
-  background-color: var(--rail-item-accent, var(--nim-text, #111827));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--rail-item-accent, var(--nim-primary)) 35%, transparent);
 }
 
 .project-rail-item-badge {
@@ -95,35 +110,17 @@
   pointer-events: none;
 }
 
-.project-rail-item-close {
-  position: absolute;
-  top: -4px;
-  right: -4px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background-color: var(--nim-bg-secondary, #1a1a1a);
-  color: var(--nim-text, #111827);
-  border: 1px solid var(--nim-border, rgba(255, 255, 255, 0.12));
-  display: none;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  line-height: 1;
-  cursor: pointer;
-  padding: 0;
+/* Same colors as the Agent gutter bubble: awaiting input, running, unread. */
+.project-rail-item-badge[data-state='orange'] {
+  background-color: var(--nim-warning);
 }
 
-.project-rail-item:hover .project-rail-item-close {
-  display: flex;
-}
-
-.project-rail-item-close:hover {
-  background-color: var(--nim-error, #ef4444);
-  color: #ffffff;
+.project-rail-item-badge[data-state='green'] {
+  background-color: var(--nim-success);
 }
 
 .project-rail-divider {
+  flex-shrink: 0;
   width: 32px;
   height: 1px;
   background-color: var(--nim-border, rgba(255, 255, 255, 0.06));
@@ -131,6 +128,7 @@
 }
 
 .project-rail-add {
+  flex-shrink: 0;
   width: 40px;
   height: 40px;
   border-radius: 50%;
@@ -159,14 +157,27 @@
   cursor: not-allowed;
 }
 
+/* App-wide items portaled in from NavigationGutter. */
+.project-rail-global-items {
+  flex-shrink: 0;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--nim-border, rgba(255, 255, 255, 0.06));
+}
+
+.project-rail-global-items:empty {
+  display: none;
+}
+
 .project-rail-context-menu {
   position: fixed;
-  /* The add menu now grows downward from the `+` button (`right-start`) and
-     `windowControlsClearance()` keeps any rail popover out from under the OS
-     window controls, so it no longer lands in the title bar (#1096). Keep the
-     opt-out anyway — declared here as well as globally (see index.css) —
-     because a menu shifted into the drag region is the surface issue #1052
-     reported: on Windows the OS ate the click on "Open folder…". */
+  /* Keep menus clickable even near the native title bar (#1052).
+     windowControlsClearance() also keeps them clear of OS window controls. */
   -webkit-app-region: no-drag;
   min-width: 180px;
   background-color: var(--nim-bg-secondary, #1a1a1a);
@@ -212,6 +223,7 @@
 }
 
 .project-rail-add-menu {
+  box-sizing: border-box;
   min-width: 260px;
   max-width: 360px;
 }
@@ -270,6 +282,12 @@
   color: var(--nim-text, #111827);
 }
 
+.project-rail-tooltip-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--nim-text-faint, var(--nim-text-muted, #6b7280));
+}
+
 .project-rail-tooltip-path {
   font-size: 11px;
   font-weight: 400;
@@ -278,3 +296,37 @@
   text-overflow: ellipsis;
 }
 
+.project-rail-item.is-dragging {
+  opacity: 0.45;
+}
+
+.project-rail-item[data-drop-position]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--nim-primary);
+  pointer-events: none;
+}
+
+.project-rail-item[data-drop-position="before"]::after { top: -5px; }
+.project-rail-item[data-drop-position="after"]::after { bottom: -5px; }
+
+.project-rail-context-menu-item:disabled {
+  color: var(--nim-text-disabled);
+  cursor: default;
+  background: none;
+}
+
+.project-rail-context-menu-item:focus-visible {
+  outline: 2px solid var(--nim-border-focus);
+  outline-offset: -2px;
+}
+
+.project-rail-add-menu > * {
+  flex-shrink: 0;
+}
+
+.project-icon-image { width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }

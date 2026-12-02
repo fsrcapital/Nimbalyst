@@ -347,6 +347,21 @@ describe('PGLiteSessionStore JSON-column read normalization', () => {
     expect(spread).toHaveProperty('tags');
   });
 
+  it('returns hasBeenNamed as a boolean when SQLite stores the column as an integer', async () => {
+    // A numeric hasBeenNamed reached the phone's client metadata, which iOS
+    // decodes strictly as Bool, so every session created from the phone was
+    // skipped as unreadable.
+    const db = {
+      query: vi.fn(async () => ({
+        rows: [makeRow({ has_been_named: 0 }), makeRow({ id: 's2', has_been_named: 1 })],
+      })),
+    };
+    const store = createPGLiteSessionStore(db as any);
+    expect((await store.get('s1'))?.hasBeenNamed).toBe(false);
+    if (!store.getMany) throw new Error('PGLite session store must support bulk reads');
+    expect((await store.getMany(['s1', 's2'])).map(s => s.hasBeenNamed)).toEqual([false, true]);
+  });
+
   it('get() falls back to {} when the metadata text is malformed', async () => {
     const db = {
       query: vi.fn(async () => ({
@@ -461,16 +476,7 @@ describe('PGLiteSessionStore JSON-column read normalization', () => {
       query: vi.fn(async () => ({
         rows: [{
           ...makeRow({
-            metadata: JSON.stringify({
-              currentTasks: [
-                { taskId: 'task-1', status: 'running' },
-                { taskId: 'task-2', status: 'completed' },
-              ],
-              currentTeammates: [
-                { agentId: 'agent-1', status: 'running' },
-                { agentId: 'agent-2', status: 'running' },
-              ],
-            }),
+            metadata: JSON.stringify({ activeSubagentCount: 2 }),
           }),
           child_count: 0,
           effective_updated_at: new Date(0),
@@ -547,6 +553,38 @@ describe('PGLiteSessionStore.updateMetadata defense-in-depth', () => {
     expect(updateCalls.length).toBe(0);
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+describe('PGLiteSessionStore.updateMetadata concurrent writes', () => {
+  it('keeps both keys when two updates read before either writes', async () => {
+    // A question's hasPendingPrompt vanished when a token-usage write overlapped it:
+    // both read the same blob, and the second whole-blob write dropped the first key.
+    let row: Record<string, unknown> = { phase: 'planning' };
+    let reads = 0;
+    let releaseReads!: () => void;
+    const bothRead = new Promise<void>(resolve => { releaseReads = resolve; });
+    const db = {
+      query: vi.fn(async (sql: string, values: unknown[] = []) => {
+        if (/^SELECT metadata FROM ai_sessions/.test(sql)) {
+          const snapshot = JSON.stringify(row);
+          if (++reads === 2) releaseReads();
+          await bothRead;
+          return { rows: [{ metadata: snapshot }] };
+        }
+        const merge = sql.match(/metadata = COALESCE\(metadata, '\{\}'::jsonb\) \|\| \$(\d+)::jsonb/);
+        const replace = sql.match(/metadata = \$(\d+)/);
+        if (merge) row = { ...row, ...JSON.parse(values[Number(merge[1]) - 1] as string) };
+        else if (replace) row = JSON.parse(values[Number(replace[1]) - 1] as string);
+        return { rows: [] };
+      }),
+    };
+    const store = createPGLiteSessionStore(db as any);
+    await Promise.all([
+      store.updateMetadata('s1', { metadata: { hasPendingPrompt: true } }),
+      store.updateMetadata('s1', { metadata: { tokenUsage: { totalTokens: 5 } } }),
+    ]);
+    expect(row).toMatchObject({ phase: 'planning', hasPendingPrompt: true, tokenUsage: { totalTokens: 5 } });
   });
 });
 

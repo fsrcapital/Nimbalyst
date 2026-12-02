@@ -12,6 +12,7 @@ import type { SessionAttentionReason } from '../ai/sessionWorkflow';
 import type { PersonalJwt, PersonalMemberId } from '../auth/jwtScopes';
 import type { SyncedReadReceipt } from '../readReceipts/readReceipts';
 import type { PersonalSyncWriteGateSnapshot } from './personalSyncWriteGate';
+import type { PendingSessionDeleteStorage } from './pendingSessionDeletes';
 
 /** Caller-side knobs for {@link SyncProvider.requestMobilePush}. */
 export interface MobilePushOptions {
@@ -81,6 +82,24 @@ export interface SyncConfig {
    * `readyState`, `send`, `close`, and the four `on*` handlers.
    */
   createWebSocket?: (url: string) => WebSocket;
+
+  /**
+   * Whether this host withholds, or still owes, the transcript of a session:
+   * its project is not enabled for sync, or was enabled and the earlier
+   * transcript is not delivered yet. Read on every index publish so a change
+   * applies without reconnecting; such sessions stay listed with
+   * `transcriptSyncDisabled` in their client metadata (NIM-7545).
+   * Omitted by hosts that never withhold transcripts.
+   */
+  isTranscriptSyncDisabled?: (projectId: string, sessionId: string) => boolean;
+
+  /**
+   * Where to save session deletes the server has not heard about yet, so a
+   * delete made while sync was down is still sent after an app restart
+   * (GitHub #1901). Omitted by hosts that do not restart in between: the
+   * list then lives in memory only.
+   */
+  pendingSessionDeletes?: PendingSessionDeleteStorage;
 }
 
 /**
@@ -130,6 +149,16 @@ export interface SyncStatus {
  * needs to know (the headless node, which must retain an unpublished transcript
  * row and retry it) reads the outcome.
  */
+/** Local guards never cross the wire; they are checked at the actual send boundary. */
+export interface PushChangeOptions { isCurrent?: () => boolean }
+export interface HierarchyIndexRow {
+  sessionId: string;
+  parentSessionId?: string | null;
+  createdBySessionId?: string | null;
+  hostDeviceId?: string;
+}
+export type HierarchySnapshotListener = (rows: readonly HierarchyIndexRow[], isCurrent: () => boolean) => void | Promise<void>;
+
 export interface PushChangeOutcome {
   /** True when the change was handed to the transport. */
   published: boolean;
@@ -139,8 +168,17 @@ export interface PushChangeOutcome {
    * False when the change was deliberately not sent -- filtered content, sync
    * disabled for the session -- and re-sending it later would be wrong. Absent
    * or true means the attempt failed and may be worth another.
+   *
+   * For a retryable `metadata_updated` the CollabV3 provider has already kept
+   * the change and resends it when the index is usable again; callers need
+   * not retry it themselves. Changes pushed with `isCurrent` are not kept.
    */
   retryable?: boolean;
+  /**
+   * True when the change was not published yet but is held in the message
+   * outbox, which will send it and then publish its index timestamp.
+   */
+  queued?: boolean;
 }
 
 /**
@@ -216,7 +254,18 @@ export interface SyncProvider {
   pushChange(
     sessionId: string,
     change: SessionChange,
+    options?: PushChangeOptions,
   ): void | Promise<void | PushChangeOutcome>;
+
+  /** Live context usage, relayed to other devices without a stored write (see liveSessionContext.ts). */
+  publishLiveContext?(sessionId: string, currentContext: { tokens: number; contextWindow: number }): Promise<PushChangeOutcome>;
+
+  /**
+   * Append transcript rows over a socket opened for this write alone, for a
+   * session that has no permanent room socket. Refuses (non-retryable) after
+   * `disconnectAll` until the provider is reconnected.
+   */
+  sendSessionMessages?(sessionId: string, messages: AgentMessage[]): Promise<PushChangeOutcome>;
 
   /**
    * Bulk update the sessions index with existing sessions.
@@ -235,6 +284,12 @@ export interface SyncProvider {
     /** Callback to load messages for a batch of sessions. Called lazily by the provider
      *  so PGLite isn't blocked loading all messages upfront. */
     getMessagesForSync?: (requests: Array<{ sessionId: string; sinceTimestamp: number }>) => Promise<Map<string, any[]>>;
+    /**
+     * Called once per requested session when its transcript upload settles:
+     * delivered (`published`), never deliverable (`retryable: false`), or
+     * failed and worth another try. Not called if the pass never ran.
+     */
+    onTranscriptSynced?: (sessionId: string, outcome: PushChangeOutcome) => void;
   }): void | Promise<IndexPublishOutcome>;
 
   /** Sync projects to the ProjectsIndex (tells mobile which projects exist and are enabled) */
@@ -258,7 +313,8 @@ export interface SyncProvider {
       model?: string;
       mode?: 'agent' | 'planning';
       sessionType?: string;
-      parentSessionId?: string;
+      parentSessionId?: string | null;
+      createdBySessionId?: string | null;
       worktreeId?: string;
       hostDeviceId?: string;
       isArchived?: boolean;
@@ -277,6 +333,8 @@ export interface SyncProvider {
       queuedPromptCount?: number;
       /** Decrypted queued prompts when the payload is present. */
       queuedPrompts?: SyncedQueuedPrompt[];
+      /** The host listed this session but withheld its transcript (NIM-7545). */
+      transcriptSyncDisabled?: boolean;
       myNotes?: string;
       nextAction?: string;
       waitingOn?: string;
@@ -292,9 +350,15 @@ export interface SyncProvider {
     }>;
   }>;
 
-  /** Subscribe to index changes (session updates broadcast to all connected clients) */
+  /** Verified server rows only, grouped into a complete proposed graph. */
+  onHierarchySnapshot?(callback: HierarchySnapshotListener): () => void;
+
+  /** Live changes and queue recovery; replayHierarchy opts into verified bootstrap hierarchy reconciliation. */
   onIndexChange?(callback: (sessionId: string, entry: {
     sessionId: string;
+    /** Hierarchy placement in a complete index row; undefined means omitted. */
+    parentSessionId?: string | null;
+    createdBySessionId?: string | null;
     /** Stable device ID of the host that owns this session. */
     hostDeviceId?: string;
     title?: string;
@@ -324,7 +388,7 @@ export interface SyncProvider {
     nextAction?: string;
     waitingOn?: string;
     attentionReasons?: SessionAttentionReason[];
-  }) => void): () => void;
+  }) => void, options?: { replayHierarchy?: boolean }): () => void;
 
   /** Get cached metadata for a session (populated from syncResponse and metadataBroadcast) */
   getCachedMetadata?(sessionId: string): {
@@ -341,6 +405,8 @@ export interface SyncProvider {
    * Note: Returns decrypted values - title is always present after decryption */
   getCachedIndexEntry?(sessionId: string): {
     sessionId: string;
+    parentSessionId?: string | null;
+    createdBySessionId?: string | null;
     /** Stable device ID of the host that owns this session. */
     hostDeviceId?: string;
     projectId: string;
@@ -436,8 +502,11 @@ export interface SyncProvider {
    * coalesce -- see `FleetActivityPublisher`. Sending one of these per streaming
    * tick would get the activity silently throttled by ActivityKit, which looks
    * identical to the feature being broken.
+   *
+   * Resolves `true` only when the frame was written to an open index socket.
+   * `false` means it was dropped locally and the server never saw it.
    */
-  sendFleetActivity?(activity: FleetActivitySnapshot, shownOnDesktop?: boolean): Promise<void>;
+  sendFleetActivity?(activity: FleetActivitySnapshot, shownOnDesktop?: boolean): Promise<boolean>;
 
   /** Get list of currently connected devices */
   getConnectedDevices?(): DeviceInfo[];
@@ -568,7 +637,7 @@ export interface SessionIndexData {
   /** Structural type: 'session' (normal), 'workstream' (parent container), 'blitz' (quick task) */
   sessionType?: string;
   /** Parent session ID for workstream/worktree hierarchy */
-  parentSessionId?: string;
+  parentSessionId?: string | null;
   /** Worktree ID for git worktree association */
   worktreeId?: string;
   /** Stable device ID of the host that owns this session. */
@@ -672,7 +741,7 @@ export interface SyncedSessionMetadata {
   /** Structural type: 'session' | 'workstream' | 'blitz' */
   sessionType?: string;
   /** Parent session ID for workstream/worktree hierarchy */
-  parentSessionId?: string;
+  parentSessionId?: string | null;
   /** Worktree association (mirrored from ai_sessions.worktree_id). */
   worktreeId?: string;
   /** Stable device ID of the host that owns this session. */
@@ -680,7 +749,7 @@ export interface SyncedSessionMetadata {
   /** Agent role marker (e.g. 'meta-agent', 'standard'); drives mobile meta-agent grouping. */
   agentRole?: string;
   /** Meta-agent parent session ID for spawned children; drives mobile meta-agent grouping. */
-  createdBySessionId?: string;
+  createdBySessionId?: string | null;
   provider?: string;
   model?: string;
   workspaceId?: string;
@@ -744,7 +813,7 @@ export interface SessionIndexEntry {
   model?: string;
   mode?: 'agent' | 'planning';
   /** Parent session ID for workstream/worktree hierarchy */
-  parentSessionId?: string;
+  parentSessionId?: string | null;
   /** Worktree ID for git worktree association */
   worktreeId?: string;
   /** Stable device ID of the host that owns this session. */
@@ -752,7 +821,7 @@ export interface SessionIndexEntry {
   /** Agent role marker (e.g. 'meta-agent', 'standard'); drives mobile meta-agent grouping. */
   agentRole?: string;
   /** Meta-agent parent session ID for spawned children; drives mobile meta-agent grouping. */
-  createdBySessionId?: string;
+  createdBySessionId?: string | null;
   /** Whether the session is archived */
   isArchived?: boolean;
   /** Whether the session is pinned */
@@ -827,6 +896,29 @@ export interface ProjectConfig {
   actions?: SyncedActionPrompt[];
   /** Timestamp of last actions update */
   lastActionsUpdate?: number;
+  /**
+   * The project's Local wiki: its folder relative to the project root,
+   * `/`-separated, no trailing slash. Present only when the project has a
+   * Local wiki; absent on desktops that predate wiki sync. `types` carries the
+   * wiki's type definitions (types that declare `storage:`), since their YAML
+   * under `.nimbalyst/trackers` does not sync as files.
+   */
+  localWiki?: SyncedLocalWiki;
+}
+
+export interface SyncedLocalWiki {
+  folder: string;
+  types?: SyncedWikiType[];
+}
+
+export interface SyncedWikiType {
+  typeId: string;
+  displayName: string;
+  displayNamePlural: string;
+  storage: 'pages' | 'table';
+  /** Field holding the item title. */
+  titleField: string;
+  fields: Array<{ name: string; type: string; itemType?: string; multiValue?: boolean }>;
 }
 
 /**

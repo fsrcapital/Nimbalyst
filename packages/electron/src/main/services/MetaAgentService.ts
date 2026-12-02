@@ -1,6 +1,7 @@
 import type { OrchestrationMessageKind } from '@nimbalyst/runtime/ai/server/types';
 import path from 'path';
 import { BrowserWindow } from 'electron';
+import { createUnderParentOrBeside } from './sessionHierarchy';
 import { randomUUID } from 'crypto';
 import { safeHandle } from '../utils/ipcRegistry';
 import { SessionManager } from '@nimbalyst/runtime/ai/server';
@@ -18,7 +19,7 @@ import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStat
 import { getDefaultAIModel } from '../utils/store';
 import { resolveStoredWorkspaceId, sameWorkspaceIdentity } from '../utils/workspaceIdentity';
 import {
-  assertChildSpawnCapacity,
+  reserveChildSpawnCapacity,
   getSessionStatusRow as querySessionStatusRow,
   getSpawnedSessionRows,
 } from './metaAgentSessionQueries';
@@ -32,6 +33,10 @@ import { AIService } from './ai/AIService';
 import { setMetaAgentToolFns } from '../mcp/metaAgentServer';
 import { computeNotificationSignature } from './metaAgentNotificationSignature';
 import { deletePendingChildUpdates } from './ai/pendingChildUpdates';
+import { inheritedOwnership, isParentNotificationSuppressed } from './extensionSessions/sessionOwnership';
+import { childReportingMetadata, resolveChildReporting, type ChildReporting } from './childReporting';
+import { startExtensionSessionService } from './extensionSessions/extensionSessionsService';
+import { broadcastSessionCreated } from './session/broadcastSessionCreated';
 import { extractMessageText, extractUserPrompts } from './metaAgentMessageText';
 import type { NotificationOptions, NotificationResult } from './NotificationService';
 import type { MobilePushResult } from '@nimbalyst/runtime/sync/types';
@@ -95,6 +100,8 @@ interface CreateChildSessionArgs {
    * value is NOT inherited from the caller.
    */
   effortLevel?: string;
+  /** none (default) | final | messages; see childReporting.ts. */
+  reporting?: string;
 }
 
 /**
@@ -146,13 +153,10 @@ interface SpawnSessionArgs {
    * provided explicitly.
    */
   inheritModel?: boolean;
-  /**
-   * If false (the default for /launch-new-session), the parent will not receive
-   * `[Child Session Update]` notifications when the spawned session completes,
-   * errors, or waits for input. Use this for fire-and-forget hand-offs where the
-   * parent is just kicking off work to escape a long context.
-   */
+  /** Legacy form of `reporting: 'final'`; used only when `reporting` is omitted. */
   notifyOnComplete?: boolean;
+  /** none (default) | final | messages; see childReporting.ts. */
+  reporting?: string;
   /**
    * When true, the new session is created at the top level — no parent, no
    * workstream container, no shared files-edited or tabs with the caller.
@@ -160,6 +164,12 @@ interface SpawnSessionArgs {
    * caller's workstream.
    */
   isolated?: boolean;
+  /**
+   * When true, the new session goes beside the caller (under the caller's
+   * parent) instead of under it, still managed by the caller. For handoff
+   * chains where each session passes work to a successor.
+   */
+  besideCaller?: boolean;
   /**
    * Reasoning effort for the new session (e.g. spawn an
    * `openai-codex:gpt-6-astra` session at 'medium'). Clamped to the resolved
@@ -264,6 +274,9 @@ export class MetaAgentService {
       this.requestMobilePush = requestMobilePush ?? null;
       this.sessionManager = new SessionManager();
       await this.sessionManager.initialize();
+      // Extension backend modules drive their owned sessions through the same
+      // prompt queue, and receive their settles from the same state feed.
+      startExtensionSessionService(aiService);
 
       setMetaAgentToolFns({
         listWorktrees: (metaSessionId, workspaceId) =>
@@ -344,6 +357,7 @@ export class MetaAgentService {
     workspaceId: string,
     input: RemoteSessionCreationInput,
     provenance: PromptProvenance = { actor: 'human', origin: 'mobile' },
+    onCreated?: (sessionId: string) => void,
   ): Promise<{
     sessionId: string;
     title: string;
@@ -391,6 +405,8 @@ export class MetaAgentService {
       hasBeenNamed: !!input.title?.trim(),
     } as any);
 
+    // Persist ownership and webhook registration before any task can execute.
+    onCreated?.(sessionId);
     await this.aiService.queuePromptForSession(sessionId, resolved.prompt, undefined, {
       promptProvenance: provenance,
     });
@@ -420,14 +436,14 @@ export class MetaAgentService {
   }
 
   /**
-   * Launch a sibling session in the same workstream from a user-triggered
+   * Launch a child session from a user-triggered
    * action prompt (the Actions dropdown in the AI composer). This is the
    * non-MCP entry point: unlike `spawnSession` (called from the meta-agent
    * MCP server), this is invoked from a human IPC and returns a typed
    * result, not stringified JSON.
    *
    * Workstream/worktree/model resolution mirrors `spawnSession` exactly:
-   * - sibling under the parent's workstream (creating the container if needed)
+   * - child of the caller inside the same container
    * - inherit parent's worktree unless `useWorktree=true`
    * - explicit `model` wins; otherwise inherit caller's model
    *
@@ -442,6 +458,7 @@ export class MetaAgentService {
       prompt: string;
       title?: string;
       model?: string;
+      effortLevel?: string;
       autoSubmit: boolean;
       useWorktree?: boolean;
     }
@@ -451,6 +468,7 @@ export class MetaAgentService {
     worktreeId: string | null;
     promotedParent: boolean;
     queuedInitialPrompt: boolean;
+    workspacePath: string;
   }> {
     if (!args?.prompt?.trim()) {
       throw new Error('prompt is required');
@@ -465,16 +483,8 @@ export class MetaAgentService {
     // canonicalized one the tool dispatcher handed us (#1551).
     const workspaceKey = resolveStoredWorkspaceId(parent.workspacePath, workspaceId);
 
-    const resolved = await this.resolveOrCreateWorkstream(parent, workspaceKey);
-    const workstreamId = resolved.workstreamId;
-
-    // Meta-agent children ALWAYS run in the parent's working directory (the
-    // shared workspace), never a fresh isolated worktree. The parent synthesizes
-    // by reading each child's written deliverable; a child that writes into its
-    // own worktree leaves the parent unable to find the file. So we ignore the
-    // requested useWorktree and inherit the parent's worktree (the main checkout
-    // for a top-level meta-agent).
-    const inheritedWorktreeId = parent.worktreeId ?? undefined;
+    const workstreamId = args.useWorktree ? null : parent.id;
+    const inheritedWorktreeId = args.useWorktree ? undefined : parent.worktreeId ?? undefined;
 
     // Explicit model wins; otherwise inherit caller's model (e.g. keep "opus"
     // on "opus") rather than dropping to the global default.
@@ -484,27 +494,29 @@ export class MetaAgentService {
     // queues + triggers only when a prompt is supplied. For prefill mode we
     // omit it so nothing runs until the user hits Send in the new session.
     const childResult = await this.createChildSessionInternal(parentSessionId, workspaceKey, {
+      // The title is the action's label ("Continue in New Session"), which says
+      // nothing about the work. Show it until the agent names the session.
       title: args.title,
+      provisionalTitle: true,
       prompt: args.autoSubmit ? args.prompt : undefined,
-      useWorktree: false,
+      useWorktree: !!args.useWorktree,
       worktreeId: inheritedWorktreeId,
       model: effectiveModel,
+      effortLevel: args.effortLevel,
       parentSessionIdOverride: workstreamId,
-    });
-
-    // Always fire-and-forget for human-triggered launches — the user can
-    // watch the new session themselves; no need to surface child-completion
-    // notifications back to the originating session.
-    await AISessionsRepository.updateMetadata(childResult.sessionId, {
-      metadata: { notifyParent: false },
+      // Always fire-and-forget for human-triggered launches — the user can
+      // watch the new session themselves; no need to surface child-completion
+      // notifications back to the originating session.
+      childReporting: 'none',
     });
 
     return {
       sessionId: childResult.sessionId,
       workstreamId,
       worktreeId: childResult.worktreeId ?? null,
-      promotedParent: resolved.promotedParent,
+      promotedParent: false,
       queuedInitialPrompt: childResult.queuedInitialPrompt,
+      workspacePath: workspaceKey,
     };
   }
 
@@ -536,14 +548,23 @@ export class MetaAgentService {
     workspaceId: string,
     args: CreateChildSessionArgs
   ): Promise<string> {
-    const result = await this.createChildSessionInternal(metaSessionId, workspaceId, args);
-    return JSON.stringify(result, null, 2);
+    const childReporting = resolveChildReporting(args.reporting);
+    const result = await this.createChildSessionInternal(metaSessionId, workspaceId, { ...args, childReporting });
+    return JSON.stringify({ ...result, reporting: childReporting }, null, 2);
   }
 
   private async createChildSessionInternal(
     metaSessionId: string,
     workspaceId: string,
-    args: CreateChildSessionArgs & { parentSessionIdOverride?: string | null }
+    args: CreateChildSessionArgs & {
+      parentSessionIdOverride?: string | null;
+      /** Written on the row before the first prompt is queued; see childReporting.ts. */
+      childReporting: ChildReporting;
+      /** Show `title` until the session names itself, instead of locking it in. */
+      provisionalTitle?: boolean;
+      /** Place the new session beside the caller rather than under it; the caller still manages it. */
+      besideCaller?: boolean;
+    }
   ): Promise<{
     sessionId: string;
     title: string;
@@ -595,12 +616,16 @@ export class MetaAgentService {
     let parentProvider: string | null = null;
     let parentModel: string | null = null;
     let callerWorkspacePath: string | null = null;
+    // A failed read is NOT treated like an orphan: the caller may be
+    // extension-owned, and a child created without its owner would escape the
+    // owner's roster and settle routing. Only a missing row falls through.
+    const parentSession = await AISessionsRepository.get(metaSessionId);
+    const callerMetadata: unknown = parentSession?.metadata ?? null;
     try {
-      const parentSession = await AISessionsRepository.get(metaSessionId);
       if (parentSession) {
         parentProvider = parentSession.provider ?? null;
-        parentModel = normalizeStoredChildModelIdentifier(parentProvider, parentSession.model ?? null);
         callerWorkspacePath = parentSession.workspacePath ?? null;
+        parentModel = normalizeStoredChildModelIdentifier(parentProvider, parentSession.model ?? null);
       }
     } catch {
       // Best-effort lookup; fall through to the hardcoded default below.
@@ -623,7 +648,7 @@ export class MetaAgentService {
     // self-describing identifier wrongly trips the claude-code mismatch guard.
     const explicitModelProvider =
       args.provider
-      ?? (args.model?.includes(':') ? ModelIdentifier.tryParse(args.model)?.provider ?? null : null)
+      ?? (args.model?.includes(':') ? ModelIdentifier.tryParse(args.model)?.provider : undefined)
       ?? parentProvider;
     const explicitModel = normalizeStoredChildModelIdentifier(explicitModelProvider, args.model ?? null);
     const model = explicitModel || defaultModel;
@@ -645,179 +670,169 @@ export class MetaAgentService {
       || (parentModel && parentModelProvider === provider ? parentModel : null)
       || ModelIdentifier.getDefaultModelId(provider);
 
-    const callerProvidedTitle = !!args.title?.trim();
+    const callerProvidedTitle = !!args.title?.trim() && !args.provisionalTitle;
     const title = (args.title || this.deriveTitleFromPrompt(args.prompt) || 'Meta Task').trim();
 
-    let worktreeId: string | null = null;
-    let worktreePath: string | null = null;
-
-    const db = getDatabase();
-    if ((args.useWorktree || args.worktreeId) && !db) {
-      throw new Error('Database not initialized');
-    }
-    const worktreeStore = db ? createWorktreeStore(db) : null;
-
-    if (args.worktreeId) {
-      if (!worktreeStore) {
-        throw new Error('Worktree store not initialized');
-      }
-
-      const existingWorktree = await worktreeStore.get(args.worktreeId);
-      if (!existingWorktree) {
-        throw new Error(`Worktree ${args.worktreeId} not found`);
-      }
-      if (!sameWorkspaceIdentity(existingWorktree.projectPath, workspaceKey)) {
-        throw new Error(`Worktree ${args.worktreeId} does not belong to this workspace`);
-      }
-      if (existingWorktree.isArchived) {
-        throw new Error(`Worktree ${args.worktreeId} is archived`);
-      }
-
-      worktreeId = existingWorktree.id;
-      worktreePath = existingWorktree.path;
-    } else if (args.useWorktree) {
-      if (!worktreeStore) {
-        throw new Error('Worktree store not initialized');
-      }
-
-      const gitWorktreeService = new GitWorktreeService();
-      const [dbNames, filesystemNames, branchNames] = await Promise.all([
-        worktreeStore.getAllNames(),
-        Promise.resolve(gitWorktreeService.getExistingWorktreeDirectories(workspaceKey)),
-        gitWorktreeService.getAllBranchNames(workspaceKey),
-      ]);
-      const existingNames = new Set<string>();
-      for (const name of dbNames) existingNames.add(name);
-      for (const name of filesystemNames) existingNames.add(name);
-      for (const name of branchNames) existingNames.add(name);
-      const finalName = gitWorktreeService.generateUniqueWorktreeName(existingNames);
-      // As-opened spelling, so the new worktree's projectPath matches the key
-      // the window and its sessions use.
-      const worktree = await gitWorktreeService.createWorktree(workspaceKey, { name: finalName });
-      await worktreeStore.create(worktree);
-      gitRefWatcher.start(worktree.path).catch((error: Error) => {
-        console.error('[MetaAgentService] Failed to start GitRefWatcher for meta-agent worktree:', error);
-      });
-      worktreeId = worktree.id;
-      worktreePath = worktree.path;
-    }
-
-    await assertChildSpawnCapacity(workspaceKey, metaSessionId);
-
-    // NIM-858: do NOT auto-promote the spawning parent to agent_role='meta-agent'.
-    // The renderer META AGENT group is reserved for genuine meta-agents (created
-    // via the Meta Agent button, which sets agentRole='meta-agent' at create
-    // time) and their children. A standard session that spawns a sibling — via
-    // the Actions-dropdown launch (launchActionSession) or the spawn_session MCP
-    // tool used by /launch-new-session — must stay agentRole='standard' so it and
-    // its sibling render flat (as workstream siblings), not under Meta Agent.
-    //
-    // A prior promotion block here claimed to be "inert" because spawn tools were
-    // gated on agentRole==='meta-agent'. That gating only covers the extension-
-    // agent (Gemini) branch in MessageStreamingHandler; the nimbalyst-meta-agent
-    // MCP server is attached to every built-in session unconditionally
-    // (McpConfigService), and launchActionSession passes a standard parent — so
-    // the block actually fired and wrongly relabeled standard parents.
-
     const sessionId = randomUUID();
-    await AISessionsRepository.create({
-      id: sessionId,
-      provider,
-      model: normalizedModel,
-      title,
-      workspaceId: workspaceKey,
-      worktreeId: worktreeId ?? undefined,
-      agentRole: 'standard',
-      createdBySessionId: metaSessionId,
-      parentSessionId: args.parentSessionIdOverride ?? null,
-      // When the meta-agent (or any caller of spawn_session) supplies an
-      // explicit title, treat the session as already named. claude-code reads
-      // this flag (via documentContext.hasBeenNamed) to set hasOutOfBandNaming
-      // and suppress in-band self-naming, so the child keeps the parent's title.
-      hasBeenNamed: callerProvidedTitle,
-    } as any);
+    const releaseCapacity = await reserveChildSpawnCapacity(workspaceKey, metaSessionId, sessionId);
+    try {
+      let worktreeId: string | null = null;
+      let worktreePath: string | null = null;
 
-    // Read-only tool segregation: persist a restricted capability scope so the
-    // child is granted only the matching dev tools at turn time (an analyze
-    // child physically cannot run_command, so it cannot build or claim to).
-    const childToolScope =
-      args.toolScope === 'read' || args.toolScope === 'write' ? args.toolScope : undefined;
-    if (childToolScope) {
-      await AISessionsRepository.updateMetadata(sessionId, { metadata: { toolScope: childToolScope } });
-    }
-
-    // Reasoning effort: every turn reads it back out of session metadata
-    // (MessageStreamingHandler for codex/others, buildClaudeCodeRuntimeConfig
-    // for claude-code), so writing it here is all that's needed. Clamp to the
-    // resolved model's ceiling so the child's effort selector displays the same
-    // level the provider will actually run at, rather than a level the
-    // transport would silently lower. Writing nothing leaves the child on the
-    // app-wide default.
-    const childEffortLevel = requestedEffortLevel
-      ? clampEffortLevel(requestedEffortLevel, normalizedModel)
-      : undefined;
-    if (childEffortLevel) {
-      await AISessionsRepository.updateMetadata(sessionId, { metadata: { effortLevel: childEffortLevel } });
-    }
-
-    const initialPrompt = args.prompt?.trim();
-    const shouldBypassExecution = this.shouldBypassChildAgentExecutionForTests();
-
-    if (initialPrompt) {
-      const promptProvenance: PromptProvenance = {
-        actor: 'agent',
-        origin: 'session-orchestration',
-        originSessionId: metaSessionId,
-      };
-      if (shouldBypassExecution) {
-        await this.persistSyntheticInputMessage(sessionId, initialPrompt, promptProvenance);
-      } else {
-        await this.aiService.queuePromptForSession(sessionId, initialPrompt, undefined, { promptProvenance });
+      const db = getDatabase();
+      if ((args.useWorktree || args.worktreeId) && !db) {
+        throw new Error('Database not initialized');
       }
-    }
+      const worktreeStore = db ? createWorktreeStore(db) : null;
 
-    const newChildParentId = args.parentSessionIdOverride ?? null;
-    for (const window of BrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed()) {
-        window.webContents.send('sessions:refresh-list', {
-          workspacePath: workspaceKey,
-          sessionId,
+      if (args.worktreeId) {
+        if (!worktreeStore) {
+          throw new Error('Worktree store not initialized');
+        }
+
+        const existingWorktree = await worktreeStore.get(args.worktreeId);
+        if (!existingWorktree) {
+          throw new Error(`Worktree ${args.worktreeId} not found`);
+        }
+        if (!sameWorkspaceIdentity(existingWorktree.projectPath, workspaceKey)) {
+          throw new Error(`Worktree ${args.worktreeId} does not belong to this workspace`);
+        }
+        if (existingWorktree.isArchived) {
+          throw new Error(`Worktree ${args.worktreeId} is archived`);
+        }
+
+        worktreeId = existingWorktree.id;
+        worktreePath = existingWorktree.path;
+      } else if (args.useWorktree) {
+        if (!worktreeStore) {
+          throw new Error('Worktree store not initialized');
+        }
+
+        const gitWorktreeService = new GitWorktreeService();
+        const [dbNames, filesystemNames, branchNames] = await Promise.all([
+          worktreeStore.getAllNames(),
+          Promise.resolve(gitWorktreeService.getExistingWorktreeDirectories(workspaceKey)),
+          gitWorktreeService.getAllBranchNames(workspaceKey),
+        ]);
+        const existingNames = new Set<string>();
+        for (const name of dbNames) existingNames.add(name);
+        for (const name of filesystemNames) existingNames.add(name);
+        for (const name of branchNames) existingNames.add(name);
+        const finalName = gitWorktreeService.generateUniqueWorktreeName(existingNames);
+        // As-opened spelling, so the new worktree's projectPath matches the key
+        // the window and its sessions use.
+        const worktree = await gitWorktreeService.createWorktree(workspaceKey, { name: finalName });
+        await worktreeStore.create(worktree);
+        gitRefWatcher.start(worktree.path, undefined, workspaceId).catch((error: Error) => {
+          console.error('[MetaAgentService] Failed to start GitRefWatcher for meta-agent worktree:', error);
         });
-        if (worktreeId) {
-          window.webContents.send('worktree:session-created', { sessionId, worktreeId });
-        }
-        // The general `sessions:refresh-list` only updates `sessionRegistryAtom`.
-        // Workstream surfaces (tab strip, left tree) also read per-parent atoms
-        // (`sessionChildrenAtom`, `workstreamStateAtom`) that the registry
-        // refresh does not touch, so we send a targeted event so listeners can
-        // patch those without re-fetching everything.
-        if (newChildParentId) {
-          window.webContents.send('sessions:child-added', {
-            workspacePath: workspaceKey,
-            parentSessionId: newChildParentId,
-            childSessionId: sessionId,
-          });
+        worktreeId = worktree.id;
+        worktreePath = worktree.path;
+      }
+
+      // create_session shares the caller's container just like spawn_session.
+      // Explicit isolation or a different worktree keeps the manager but no tree edge.
+      if (!args.useWorktree && !args.worktreeId && parentSession?.worktreeId) {
+        worktreeId = parentSession.worktreeId;
+        worktreePath = parentSession.worktreePath ?? null;
+      }
+      // Beside the caller = under the caller's own parent (top level for a root caller).
+      const besideCallerParentId = parentSession?.parentSessionId ?? null;
+      const preferredParentId = args.parentSessionIdOverride === null ? null
+        : !parentSession || (parentSession.worktreeId ?? null) !== (worktreeId ?? null) ? null
+        : args.besideCaller ? besideCallerParentId : metaSessionId;
+
+      // NIM-858: do NOT auto-promote the spawning parent to agent_role='meta-agent'.
+      // Spawned sessions keep their configured role; parentage carries the tree.
+
+
+      // Read-only tool segregation: persist a restricted capability scope so the
+      // child is granted only the matching dev tools at turn time (an analyze
+      // child physically cannot run_command, so it cannot build or claim to).
+      const childToolScope =
+        args.toolScope === 'read' || args.toolScope === 'write' ? args.toolScope : undefined;
+
+      // Reasoning effort: every turn reads it back out of session metadata
+      // (MessageStreamingHandler for codex/others, buildClaudeCodeRuntimeConfig
+      // for claude-code). Clamp to the resolved model's ceiling so the child's
+      // effort selector displays the same level the provider will actually run
+      // at, rather than a level the transport would silently lower. Writing
+      // nothing leaves the child on the app-wide default.
+      const childEffortLevel = requestedEffortLevel
+        ? clampEffortLevel(requestedEffortLevel, normalizedModel)
+        : undefined;
+
+      // Everything a reader must never see missing goes in the insert itself:
+      // notifyParent written after the prompt was queued let a fast child settle
+      // notify a parent that asked not to be told. A child of an extension-owned
+      // session inherits the owner (never the directive).
+      const childMetadata: Record<string, unknown> = {
+        ...inheritedOwnership(callerMetadata),
+        ...(childToolScope ? { toolScope: childToolScope } : {}),
+        ...(childEffortLevel ? { effortLevel: childEffortLevel } : {}),
+        ...childReportingMetadata(args.childReporting, metaSessionId),
+        ...(args.parentSessionIdOverride === null && !args.useWorktree ? { isolated: true } : {}),
+      };
+
+      const treeParentId = await createUnderParentOrBeside(parentSessionId => AISessionsRepository.create({
+        id: sessionId,
+        provider,
+        model: normalizedModel,
+        title,
+        workspaceId: workspaceKey,
+        worktreeId: worktreeId ?? undefined,
+        agentRole: 'standard',
+        createdBySessionId: metaSessionId,
+        parentSessionId,
+        // When the meta-agent (or any caller of spawn_session) supplies an
+        // explicit title, treat the session as already named. claude-code reads
+        // this flag (via documentContext.hasBeenNamed) to set hasOutOfBandNaming
+        // and suppress in-band self-naming, so the child keeps the parent's title.
+        hasBeenNamed: callerProvidedTitle,
+        metadata: childMetadata,
+      }), preferredParentId, besideCallerParentId);
+
+      const initialPrompt = args.prompt?.trim();
+      const shouldBypassExecution = this.shouldBypassChildAgentExecutionForTests();
+
+      if (initialPrompt) {
+        const promptProvenance: PromptProvenance = {
+          actor: 'agent',
+          origin: 'session-orchestration',
+          originSessionId: metaSessionId,
+        };
+        if (shouldBypassExecution) {
+          await this.persistSyntheticInputMessage(sessionId, initialPrompt, promptProvenance);
+        } else {
+          await this.aiService.queuePromptForSession(sessionId, initialPrompt, undefined, { promptProvenance });
         }
       }
-    }
 
-    if (initialPrompt && !shouldBypassExecution) {
-      await this.aiService.triggerQueuedPromptProcessingForSession(sessionId, worktreePath || workspaceKey, 'meta-agent');
-    }
+      broadcastSessionCreated({
+        workspacePath: workspaceKey,
+        sessionId,
+        parentSessionId: treeParentId,
+        worktreeId,
+      });
 
-    return {
-      sessionId,
-      title,
-      provider,
-      model: normalizedModel,
-      worktreeId,
-      worktreePath,
-      worktreeMode: args.worktreeId ? 'existing' : args.useWorktree ? 'new' : 'none',
-      createdBySessionId: metaSessionId,
-      queuedInitialPrompt: !!initialPrompt,
-      parentSessionId: args.parentSessionIdOverride ?? null,
-      effortLevel: childEffortLevel ?? null,
-    };
+      if (initialPrompt && !shouldBypassExecution) {
+        await this.aiService.triggerQueuedPromptProcessingForSession(sessionId, worktreePath || workspaceKey, 'meta-agent');
+      }
+
+      return {
+        sessionId,
+        title,
+        provider,
+        model: normalizedModel,
+        worktreeId,
+        worktreePath,
+        worktreeMode: args.useWorktree ? 'new' : worktreeId ? 'existing' : 'none',
+        createdBySessionId: metaSessionId,
+        queuedInitialPrompt: !!initialPrompt,
+        parentSessionId: treeParentId,
+        effortLevel: childEffortLevel ?? null,
+      };
+    } finally { releaseCapacity(); }
   }
 
   private async spawnSession(
@@ -839,19 +854,18 @@ export class MetaAgentService {
     const workspaceKey = resolveStoredWorkspaceId(parent.workspacePath, workspaceId);
 
     const isolated = args.isolated === true;
-
-    // Sibling mode: resolve (or create) a workstream container so the new
-    // session shares files-edited, tabs, and workstream overview with the
-    // caller. Isolated mode skips this entirely — the new session is a
-    // top-level row with no parent, intended for fix-and-commit work that
-    // should not pollute the caller's workstream.
-    let workstreamId: string | null = null;
-    let promotedParent = false;
-    if (!isolated) {
-      const resolved = await this.resolveOrCreateWorkstream(parent, workspaceKey);
-      workstreamId = resolved.workstreamId;
-      promotedParent = resolved.promotedParent;
+    const reporting = resolveChildReporting(args.reporting, args.notifyOnComplete === true);
+    // An isolated session is top-level; one that reports back is really a
+    // worker, and would be filed outside the caller's tree (#1876).
+    if (isolated && reporting !== 'none') {
+      throw new Error(
+        `isolated cannot be combined with reporting "${reporting}": isolated is for unrelated, fire-and-forget work. ` +
+        'To get this worker\'s result back, omit isolated so it nests under you.'
+      );
     }
+
+    const workstreamId = isolated || args.useWorktree ? null : parent.id;
+    const promotedParent = false;
 
     // Inherit the caller's worktree by default. spawn_session means "continue
     // work in the same checkout I'm in"; without this, a child created from a
@@ -876,91 +890,19 @@ export class MetaAgentService {
       model: effectiveModel,
       effortLevel: args.effortLevel,
       parentSessionIdOverride: workstreamId,
+      besideCaller: args.besideCaller === true,
+      // Default is fire-and-forget: kicking off work in a fresh session is the
+      // common /launch-new-session use case (escape a long parent context).
+      childReporting: reporting,
     });
-
-    // Default is fire-and-forget: kicking off work in a fresh session is the
-    // common /launch-new-session use case (escape a long parent context).
-    const notifyOnComplete = args.notifyOnComplete === true;
-    if (!notifyOnComplete) {
-      await AISessionsRepository.updateMetadata(childResult.sessionId, {
-        metadata: { notifyParent: false },
-      });
-    }
 
     return JSON.stringify({
       ...childResult,
       isolated,
       workstreamId,
       promotedParent,
-      notifyOnComplete,
+      reporting,
     }, null, 2);
-  }
-
-  private async resolveOrCreateWorkstream(
-    parent: { id: string; title?: string; provider: string; model?: string | null; sessionType?: string; parentSessionId?: string | null; worktreeId?: string | null },
-    workspaceId: string
-  ): Promise<{ workstreamId: string | null; promotedParent: boolean }> {
-    // A worktree IS the workstream — the worktree row in the `worktrees` table is the
-    // container, and every session inside it is a flat sibling keyed by `worktree_id`.
-    // Never wrap a worktree-resident session in a `session_type='workstream'` row;
-    // that produces a forbidden third layer (worktree → workstream → session) and
-    // confuses every grouping derivation (worktreeGroupsData, FilesEditedSidebar,
-    // the workstream tab strip). Hard rule: two layers max.
-    if (parent.worktreeId) {
-      return { workstreamId: null, promotedParent: false };
-    }
-
-    if (parent.parentSessionId) {
-      return { workstreamId: parent.parentSessionId, promotedParent: false };
-    }
-
-    if (parent.sessionType === 'workstream') {
-      return { workstreamId: parent.id, promotedParent: false };
-    }
-
-    const workstreamId = randomUUID();
-    const workstreamTitle = (parent.title && parent.title.trim()) ? parent.title : 'Workstream';
-
-    await AISessionsRepository.create({
-      id: workstreamId,
-      provider: parent.provider,
-      model: parent.model ?? undefined,
-      title: workstreamTitle,
-      workspaceId,
-      sessionType: 'workstream',
-    });
-
-    // Tag the workstream container in metadata so existing renderer code that
-    // relies on metadata.isWorkstreamRoot continues to work.
-    await AISessionsRepository.updateMetadata(workstreamId, {
-      metadata: { isWorkstreamRoot: true },
-    });
-
-    // Reparent the original session under the new workstream container.
-    await AISessionsRepository.updateMetadata(parent.id, {
-      parentSessionId: workstreamId,
-    });
-
-    // Tell the renderer the original session is now a child of the workstream
-    // so per-parent atoms (sessionChildrenAtom, workstreamStateAtom) get
-    // patched alongside the registry refresh that fires below.
-    for (const window of BrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed()) {
-        window.webContents.send('sessions:child-added', {
-          workspacePath: workspaceId,
-          parentSessionId: workstreamId,
-          childSessionId: parent.id,
-        });
-      }
-    }
-
-    // SyncedSessionStore is now the single push path: the create() above pushes
-    // title/provider/model/sessionType for the new workstream, and the
-    // updateMetadata() above pushes the reparented child's parentSessionId.
-    // Both reach iOS via the index channel without needing an explicit
-    // pushChange here.
-
-    return { workstreamId, promotedParent: true };
   }
 
   private async listWorktreesJson(metaSessionId: string, workspaceId: string): Promise<string> {
@@ -1031,6 +973,52 @@ export class MetaAgentService {
       options.includeFullResponse ?? true
     );
     return JSON.stringify(data, null, 2);
+  }
+
+  /** A read-only projection for machine clients. No input text or transcript rows.
+   * Read the tail: the older meta-agent projection is intentionally capped at the
+   * first 500 rows, which can return a stale response in a long-lived bot session. */
+  public async getBotSessionResult(workspaceId: string, sessionId: string) {
+    const session = await AISessionsRepository.get(sessionId);
+    if (!session || !sameWorkspaceIdentity(session.workspacePath, workspaceId)) throw new Error('Session not found.');
+    const [status, messages, files, queue, pendingPrompt, activeQueue] = await Promise.all([
+      this.getSessionStatusRow(sessionId, resolveStoredWorkspaceId(session.workspacePath, workspaceId)),
+      AgentMessagesRepository.listTail(sessionId, 2000),
+      SessionFilesRepository.getFilesBySession(sessionId, 'edited'),
+      databaseWorker.query<{ status: string; error_message: string | null }>(
+        `SELECT status, error_message FROM queued_prompts WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1`, [sessionId]),
+      this.getPendingInteractivePrompt(sessionId),
+      databaseWorker.query<{ id: string }>(
+        `SELECT id FROM queued_prompts WHERE session_id = $1 AND status IN ('pending', 'executing') LIMIT 1`, [sessionId]),
+    ]);
+    if (!status || typeof status.status !== 'string') throw new Error('Session state is not available yet.');
+    // Codex can run a session-naming reminder after persisting its final reply.
+    // That internal input and its tagged output are not a new user turn.
+    // Keep a genuine later input as the boundary even when it has no reply.
+    const userTurnMessages = messages.filter((m) => m.metadata?.promptType !== 'system_reminder');
+    let lastInput = -1;
+    for (let i = userTurnMessages.length - 1; i >= 0; i--) if (userTurnMessages[i].direction === 'input') { lastInput = i; break; }
+    const turn = userTurnMessages.slice(lastInput + 1);
+    const text = turn.filter((m) => m.direction === 'output').map((m) => extractMessageText(m.content, m.metadata)).filter(Boolean).join('\n\n');
+    const errors = turn.flatMap((m) => {
+      try { const value = JSON.parse(m.content); return typeof value.error === 'string' ? [value.error] : []; } catch { return []; }
+    });
+    if (queue.rows[0]?.status === 'failed' && queue.rows[0].error_message) errors.push(queue.rows[0].error_message);
+    const metadata = session.metadata as Record<string, unknown> | undefined;
+    return {
+      sessionId, state: status.status as string,
+      latestResponse: text ? text.slice(0, 50_000) : null,
+      responseTruncated: text.length > 50_000 || (messages.length === 2000 && lastInput < 0),
+      changedFiles: [...new Set(files.map((file) => this.stripWorkspacePath(file.filePath, session.worktreePath || workspaceId)))],
+      // Preserve explicitly recorded evidence; never infer a passing test/review
+      // from a successful agent turn. Narrative evidence remains in latestResponse.
+      tests: metadata?.testResults ?? { status: 'not_recorded', results: [] },
+      reviews: metadata?.reviewResults ?? { status: 'not_recorded', results: [] },
+      errors: [...new Set(errors)],
+      queueOutcome: queue.rows[0]?.status ?? null,
+      hasQueuedWork: activeQueue.rows.length > 0,
+      pendingPrompt,
+    };
   }
 
   private async listQueuedPromptsJson(
@@ -1139,7 +1127,10 @@ export class MetaAgentService {
     );
     const status = (statusRow?.status || 'idle') as SessionStatusValue;
     const workspaceForDrive = session.worktreePath || session.workspacePath || workspaceId;
-    const idleEnoughToDrive = status === 'idle' || status === 'interrupted' || status === 'error';
+    // Batch informational arrivals without depending on a mounted transcript.
+    const idle = status === 'idle' || status === 'interrupted' || status === 'error';
+    const heldForNextTurn = idle && !interrupt && (messageKind === 'report' || messageKind === 'status');
+    const idleEnoughToDrive = idle && !heldForNextTurn;
     const interruptSkippedReason = interrupt
       ? this.reasonToSkipInterrupt(status, session.provider)
       : null;
@@ -1148,12 +1139,18 @@ export class MetaAgentService {
     let processingTriggered = idleEnoughToDrive;
     let interrupted = false;
     let interruptMethod: string | null = null;
+    let interruptDeferred: string | null = null;
     let driveOutcome: string | null = null;
+    const deferredDrive = heldForNextTurn
+      ? this.aiService.requestDeferredReportDrive(sessionId, workspaceForDrive)
+      : null;
 
     if (shouldInterrupt) {
       const result = await this.aiService.interruptCurrentTurn(sessionId);
       interrupted = result.success;
       interruptMethod = result.method ?? null;
+      // #1682: mid-commit, the interrupt waits for the commit call and then runs.
+      interruptDeferred = result.deferred ?? null;
       // The drive runs even when the interrupt found no live provider: a session
       // that only nominally reports running has nothing else coming to trigger it.
       //
@@ -1179,8 +1176,17 @@ export class MetaAgentService {
       statusBeforeQueue: status,
       processingTriggered,
       interrupted,
+      ...(heldForNextTurn ? { heldForNextTurn } : {}),
+      ...(deferredDrive ? {
+        deferredDriveScheduled: deferredDrive.scheduled,
+        ...(deferredDrive.scheduled
+          ? { deferredDriveCoalesced: deferredDrive.coalesced,
+            ...(!deferredDrive.coalesced ? { deferredDriveDelayMs: deferredDrive.delayMs } : {}) }
+          : { deferredDriveHeldReason: deferredDrive.reason }),
+      } : {}),
       ...(interruptMethod ? { interruptMethod } : {}),
       ...(interruptSkippedReason ? { interruptSkippedReason } : {}),
+      ...(interruptDeferred ? { interruptDeferred } : {}),
       ...(driveOutcome ? { driveOutcome } : {}),
     }, null, 2);
   }
@@ -1359,15 +1365,14 @@ export class MetaAgentService {
       }
 
       const session = await AISessionsRepository.get(sessionId);
-      if (!session || session.agentRole === 'meta-agent' || !session.createdBySessionId || !session.workspacePath) {
+      if (!session || !session.createdBySessionId || !session.workspacePath) {
         return;
       }
 
-      // Honor fire-and-forget: spawn_session sets metadata.notifyParent=false on
-      // the child for /launch-new-session-style hand-offs where the parent does
-      // not want to receive [Child Session Update] follow-up prompts.
-      const childMetadata = (session.metadata as Record<string, unknown> | undefined) ?? undefined;
-      if (childMetadata && childMetadata.notifyParent === false) {
+      // Honor fire-and-forget (spawn_session writes notifyParent=false on the
+      // child for /launch-new-session-style hand-offs), and owners that route
+      // child settles to themselves (extensionSessionsService delivers those).
+      if (isParentNotificationSuppressed(session.metadata)) {
         return;
       }
 
@@ -1592,8 +1597,14 @@ export class MetaAgentService {
         ((session.metadata as Record<string, unknown> | undefined)?.toolScope as string | undefined) ?? null;
     }
 
-    const messages = await AgentMessagesRepository.list(sessionId, { limit: 500 });
-    const userPrompts = extractUserPrompts(messages);
+    // NIM-7428: list() is oldest-first, so reading one page of it froze the
+    // response fields mid-session once a child passed 500 rows. Results come from
+    // the newest page; the first page is read only for the prompts it adds.
+    const PAGE = 500;
+    const messages = await AgentMessagesRepository.listTail(sessionId, PAGE);
+    const firstTailId = messages[0]?.id ?? Number.POSITIVE_INFINITY;
+    const head = messages.length < PAGE ? [] : await AgentMessagesRepository.list(sessionId, { limit: PAGE });
+    const userPrompts = extractUserPrompts([...head.filter((m) => (m.id ?? 0) < firstTailId), ...messages]);
     const recentMessages = this.extractRecentMessages(messages, 3);
     const pendingPrompt = await this.getPendingInteractivePrompt(sessionId);
 

@@ -131,6 +131,18 @@ body
     expect(actions[1].id).toBe('e-cafe-creme');
   });
 
+  it('keeps non-Latin headings as distinct actions', () => {
+    const content = `## 审查已改动文件
+First prompt body.
+
+## 制定实施方案
+Second prompt body.
+`;
+    const { actions, diagnostics } = parseActionPromptsFile(content);
+    expect(diagnostics).toEqual([]);
+    expect(actions.map((a) => a.id)).toEqual(['审查已改动文件', '制定实施方案']);
+  });
+
   describe('action launch config', () => {
     it('leaves config undefined when no known key starts the body', () => {
       const content = `## No Config Action
@@ -166,6 +178,25 @@ Look at the originating session and propose a new plan.
       expect(actions[0].body).toBe('Look at the originating session and propose a new plan.');
     });
 
+    it('parses effort and falls back with a diagnostic on an unknown level', () => {
+      const ok = parseActionPromptsFile(`## A
+model: claude-code:sonnet
+effort: Medium
+
+Body.
+`);
+      expect(ok.diagnostics).toEqual([]);
+      expect(ok.actions[0].config).toMatchObject({ model: 'claude-code:sonnet', effort: 'medium' });
+
+      const bad = parseActionPromptsFile(`## B
+effort: turbo
+
+Body.
+`);
+      expect(bad.diagnostics.map((d) => d.code)).toEqual(['invalid-effort']);
+      expect(bad.actions[0].config?.effort).toBeUndefined();
+    });
+
     it('fills missing keys with defaults when a partial config is given', () => {
       const content = `## Just launch
 launch: new-session
@@ -178,6 +209,7 @@ Body here.
       expect(actions[0].config).toEqual({
         launch: 'new-session',
         model: undefined,
+        effort: undefined,
         foreground: true,
         autoSubmit: true,
         worktree: false,

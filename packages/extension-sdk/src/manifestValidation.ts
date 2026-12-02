@@ -39,6 +39,8 @@ const KNOWN_PERMISSION_IDS: readonly ExtensionPermissionId[] = [
   'nimbalyst-database-write',
   'secrets-read',
   'mcp-server-register',
+  'ai-sessions',
+  'terminals',
 ];
 
 /**

@@ -10,9 +10,13 @@ import { safeHandle } from "../../../utils/ipcRegistry";
 import { logger } from "../../../utils/logger";
 import {
   hasTerminalizedAskUserQuestion,
-  persistAskUserQuestionTerminalResult,
+  persistInteractivePromptTerminalResult,
 } from "../askUserQuestionFallbackResolution";
 import { deliverCodexQuestionAnswer } from "../codexQuestionDelivery";
+import { hasPersistedTerminalResult } from "../questionTerminalResultLookup";
+import { sessionFallbackMayCarryAnswer } from "../../../mcp/tools/interactivePromptFallback";
+import { hasLiveInteractivePrompt } from "../../../mcp/tools/interactivePromptLiveness";
+import { queueAnswerUntilTurnEnds } from "../requestUserInputOrphanedAnswer";
 import type { AIServiceContext } from "./AIServiceContext";
 import { getTerminalSessionManager } from "../../TerminalSessionManager";
 import { ensureClaudeCliSession } from "../claudeCliLauncherSingleton";
@@ -125,8 +129,12 @@ export function registerAskUserQuestionAnswerHandler(
         });
       }
 
+      // A Claude Code card with no waiter on its own channel has no live
+      // waiter; a fallback listener would be a different question.
       const sessionFallbackChannel = `ask-user-question:${resolvedSessionId}`;
       const hasSessionFallbackWaiter =
+        !hasMcpWaiter &&
+        sessionFallbackMayCarryAnswer(session.provider, questionId) &&
         ipcMain.listenerCount(sessionFallbackChannel) > 0;
       if (hasSessionFallbackWaiter) {
         logger.main.info(
@@ -184,7 +192,12 @@ export function registerAskUserQuestionAnswerHandler(
         // Issue #773: without a terminal tool_result the widget stayed pending, so
         // every re-click auto-resumed again. Refuse a repeat answer for a question
         // this process already terminalized.
-        if (hasTerminalizedAskUserQuestion(resolvedSessionId, questionId)) {
+        // The in-memory set is empty after a restart; the durable row is not,
+        // so a late answer from an older mobile build or voice is refused too.
+        if (
+          hasTerminalizedAskUserQuestion(resolvedSessionId, questionId) ||
+          (await hasPersistedTerminalResult(resolvedSessionId, questionId))
+        ) {
           logger.main.info(
             `[AIService] AskUserQuestion already answered without a live handler; ignoring repeat: ${questionId}`
           );
@@ -194,7 +207,7 @@ export function registerAskUserQuestionAnswerHandler(
         // Issue #1116: terminalize the tool call BEFORE resuming. The live paths
         // (provider resolve / MCP settle / abort) each write this row; the fallback
         // did not, so the widget never completed and came back on every remount.
-        await persistAskUserQuestionTerminalResult({
+        await persistInteractivePromptTerminalResult({
           sessionId: resolvedSessionId,
           questionId,
           answers,
@@ -202,6 +215,9 @@ export function registerAskUserQuestionAnswerHandler(
         });
 
         if (session.provider === "claude-code-cli") {
+          if (hasLiveInteractivePrompt(resolvedSessionId)) {
+            return { success: true };
+          }
           if (!session.workspacePath) {
             return { success: false, error: "Session workspace is unavailable" };
           }
@@ -240,6 +256,27 @@ export function registerAskUserQuestionAnswerHandler(
           .join("\n");
         const resumeMessage = `[Resuming after answering a question]\n\n${answerText}`;
 
+        // Another prompt is blocking the turn right now; resuming would abort
+        // it (sendMessage replaces the running request). The answer is already
+        // this card's terminal result above, and reaches the agent through the
+        // prompt queue when the turn ends (NIM-7649).
+        if (hasLiveInteractivePrompt(resolvedSessionId)) {
+          logger.main.info(
+            `[AIService] AskUserQuestion ${questionId} has no live handler but another prompt is live; queuing the answer: ${resolvedSessionId}`
+          );
+          try {
+            await queueAnswerUntilTurnEnds({
+              sessionId: resolvedSessionId,
+              promptId: questionId,
+              message: resumeMessage,
+              publish: (id) => ctx.publishQueueStateToSync(id),
+            });
+          } catch (err) {
+            logger.main.error(`[AIService] Failed to queue the AskUserQuestion answer for ${questionId}: ${err}`);
+          }
+          return { success: true };
+        }
+
         logger.main.info(
           `[AIService] No live handler for AskUserQuestion, auto-resuming session: ${resolvedSessionId}`
         );
@@ -251,7 +288,8 @@ export function registerAskUserQuestionAnswerHandler(
             await ctx.sendMessageHandler!(
               event,
               resumeMessage,
-              undefined,
+              // Not a human turn: it must not supersede other open questions.
+              { promptOrigin: "interactive-question" },
               resolvedSessionId,
               workspacePath
             );

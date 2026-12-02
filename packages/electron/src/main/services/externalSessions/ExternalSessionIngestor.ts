@@ -13,6 +13,7 @@ import type {
   ExternalSessionRef,
   ExternalSessionSource,
 } from "./types";
+import { ExternalIngestQueueFullError } from "./types";
 
 export interface ExternalWorkspaceRoute {
   workspacePath: string;
@@ -28,6 +29,8 @@ export interface ExternalIngestResult {
   messagesAdded: number;
   hasMore: boolean;
   skipped?: boolean;
+  /** Re-ingesting this file before it changes on disk cannot produce anything new. */
+  settled?: boolean;
 }
 export interface LegacyExternalMessage {
   id: number;
@@ -46,6 +49,8 @@ interface Dependencies {
   ) => { status: string; isStreaming?: boolean } | null;
   processNewMessages: (id: string, provider: string) => Promise<unknown>;
   refresh: (workspacePath: string) => void;
+  /** The user deleted the local session for this provider log. */
+  isDeleted?: (providerId: string, externalId: string) => boolean;
   hasPendingOwnership?: (
     ref: ExternalSessionRef,
     route: ExternalWorkspaceRoute
@@ -104,9 +109,7 @@ export class ExternalSessionIngestor {
     if (source.providerId !== ref.providerId)
       return Promise.reject(new Error("External source provider mismatch"));
     if (this.pending >= this.maxPending)
-      return Promise.reject(
-        new Error("External ingestion queue is full; retry on next scan")
-      );
+      return Promise.reject(new ExternalIngestQueueFullError());
     const key = JSON.stringify([ref.providerId, ref.externalId]);
     this.pending++;
     const fence: {
@@ -214,6 +217,14 @@ export class ExternalSessionIngestor {
     let sessionId = await this.deps.persistence.resolveSessionId(identity);
     fence.sessionId = sessionId ?? undefined;
     if (!eligible()) return skipped();
+    // GitHub #1825: deleting the local row must not let the follower import the
+    // provider's log again as a new session. An explicit manual import may.
+    if (
+      !sessionId &&
+      !options.manual &&
+      this.deps.isDeleted?.(ref.providerId, ref.externalId)
+    )
+      return { ...skipped(), settled: true };
     let session = sessionId ? await this.deps.sessions.get(sessionId) : null;
     if (!eligible()) return skipped();
     const owned = () => {
@@ -232,8 +243,14 @@ export class ExternalSessionIngestor {
             session.metadata?.externalIngestionOwner === "nimbalyst"))
       );
     };
+    // A Nimbalyst-owned row never becomes importable; live turns and pending
+    // claims are transient and must be revisited.
+    const nativeOwned =
+      !!session &&
+      (!isImportedSessionConfig(session.providerConfig) ||
+        session.metadata?.externalIngestionOwner === "nimbalyst");
     if (owned() || (await this.deps.hasPendingOwnership?.(ref, route)))
-      return skipped();
+      return nativeOwned ? { ...skipped(), settled: true } : skipped();
     if (!eligible() || owned()) return skipped();
     const cursor = await this.deps.persistence.getCursor(identity);
     if (!eligible() || owned()) return skipped();
@@ -277,8 +294,19 @@ export class ExternalSessionIngestor {
           titleKind: batch.titleKind,
           model: batch.model,
         });
-        return { messagesAdded: 0, hasMore: batch.hasMore };
+        return {
+          messagesAdded: 0,
+          hasMore: batch.hasMore,
+          settled: !batch.hasMore,
+        };
       }
+      // A delete can land while the reads above were pending; check again at
+      // the last synchronous point before the row is created.
+      if (
+        !options.manual &&
+        this.deps.isDeleted?.(ref.providerId, ref.externalId)
+      )
+        return { ...skipped(), settled: true };
       createdTitle = ref.parentToolUseId
         ? "Imported Session"
         : batch.title ?? ref.title ?? "Imported Session";
@@ -426,6 +454,10 @@ export class ExternalSessionIngestor {
       sessionId,
       messagesAdded: messages.length,
       hasMore: batch.hasMore,
+      // An undefined parent title can mean title reconstruction is still behind
+      // the cursor, which only later passes over the same bytes complete.
+      settled:
+        !batch.hasMore && (!!ref.parentToolUseId || batch.title !== undefined),
     };
   }
 
@@ -570,7 +602,7 @@ export async function readLegacyExternalMessages(
   return rows.map((row) => ({ ...row, createdAt: row.created_at }));
 }
 
-function isImportedSessionConfig(config: unknown): boolean {
+export function isImportedSessionConfig(config: unknown): boolean {
   return (
     !!config &&
     typeof config === "object" &&

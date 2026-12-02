@@ -30,6 +30,7 @@ import type {
   RevisionSnapshotAdapter,
 } from '@nimbalyst/runtime';
 import type { CollabDocumentConfig } from '../../utils/collabDocumentOpener';
+import { collabPresenceName } from '../../utils/collabPresenceName';
 import { store, editorDirtyAtom, makeEditorKey } from '@nimbalyst/runtime/store';
 import { errorNotificationService } from '../../services/ErrorNotificationService';
 import {
@@ -102,7 +103,7 @@ export function createCollaborationContext(args: {
     awareness,
     user: {
       id: activeConfig.teamMemberId,
-      name: activeConfig.userName ?? activeConfig.teamMemberId,
+      name: collabPresenceName(activeConfig),
       color: pickCursorColor(activeConfig.teamMemberId),
     },
     ...(hostedComments ? { comments: hostedComments.service } : {}),
@@ -201,6 +202,15 @@ const contentFlushRegistry = new WeakMap<
  * A binding that never registers a flush contributes nothing here, so this
  * still closes the provider-to-server half for every collaborative document.
  */
+/**
+ * Whether an editor's binding has registered its pending-content flush yet.
+ * Editors that buffer writes (Excalidraw, CSV, mockup) register it once they
+ * are bound to the Y.Doc, which can be after they register their API.
+ */
+export function hasContentFlush(collaboration: CollaborationContext): boolean {
+  return (contentFlushRegistry.get(collaboration)?.size ?? 0) > 0;
+}
+
 export async function flushCollaborativeContent(
   collaboration: CollaborationContext,
 ): Promise<boolean> {
@@ -272,11 +282,49 @@ export function notifyCollabStatus(
 // Collab-enabled EditorHost factory
 // ---------------------------------------------------------------------------
 
+/** A read-only flag the host reads live and pushes to `onReadOnlyChanged`. */
+export interface ReadOnlySignal {
+  get(): boolean;
+  set(next: boolean): void;
+  subscribe(callback: (readOnly: boolean) => void): () => void;
+}
+
+/**
+ * `alsoReadOnly` is read synchronously on every `get()`, for a fact that can
+ * change before React state catches up (the room's verdict lands in the same
+ * tick as the `connected` status that triggers a first-open seed).
+ */
+export function createReadOnlySignal(initial: boolean, alsoReadOnly?: () => boolean): ReadOnlySignal {
+  let value = initial;
+  const listeners = new Set<(readOnly: boolean) => void>();
+  const get = (): boolean => value || alsoReadOnly?.() === true;
+  // Listeners hear the combined value `get()` returns, and only when it
+  // changes: clearing the local flag while the verdict still locks the body
+  // must not announce "editable".
+  let lastNotified = get();
+  return {
+    get,
+    set(next) {
+      value = next;
+      const combined = get();
+      if (combined === lastNotified) return;
+      lastNotified = combined;
+      for (const listener of [...listeners]) listener(combined);
+    },
+    subscribe(callback) {
+      listeners.add(callback);
+      return () => listeners.delete(callback);
+    },
+  };
+}
+
 export interface CollabExtensionHostArgs {
   filePath: string;
   fileName: string;
   isActive: boolean;
   workspaceId?: string;
+  /** Local project folder the tab is open in; workspaceId is a scope key. */
+  workspacePath?: string;
   activeConfig: CollabDocumentConfig;
   collaboration: CollaborationContext;
   onDirtyChange?: (isDirty: boolean) => void;
@@ -291,6 +339,11 @@ export interface CollabExtensionHostArgs {
   embedded?: boolean;
   readOnly?: boolean;
   /**
+   * A live read-only state that can change after mount (a commenter, or an
+   * editor demoted mid-session). Takes precedence over `readOnly`.
+   */
+  readOnlySignal?: ReadOnlySignal;
+  /**
    * Receives the editor's scroll viewport when it publishes one.
    *
    * Only surfaces that show several documents in sequence supply this -- today
@@ -299,6 +352,13 @@ export interface CollabExtensionHostArgs {
    * is dropped, which is the same as never registering.
    */
   onViewportRegistered?: (viewport: EditorViewport | null) => void;
+  /**
+   * 'hidden' for an editor mounted with no tab, for an agent's tool call: an
+   * open tab of the same page then keeps the API. Defaults to 'visible'.
+   */
+  editorAPIPriority?: 'visible' | 'hidden';
+  /** The registry owner token, when the caller unregisters the API itself. */
+  editorAPIOwnerToken?: ReturnType<typeof createEditorAPIOwnerToken>;
 }
 
 /**
@@ -319,6 +379,7 @@ export function createCollabExtensionHost(
     fileName,
     isActive,
     workspaceId,
+    workspacePath,
     activeConfig,
     collaboration,
     onDirtyChange,
@@ -327,11 +388,13 @@ export function createCollabExtensionHost(
     subscribeToThemeChanges,
     embedded = false,
     readOnly = false,
+    readOnlySignal,
     onViewportRegistered,
+    editorAPIPriority = 'visible',
   } = args;
 
   const editorKey = makeEditorKey(filePath);
-  const editorAPIOwnerToken = createEditorAPIOwnerToken(`collab:${filePath}`);
+  const editorAPIOwnerToken = args.editorAPIOwnerToken ?? createEditorAPIOwnerToken(`collab:${filePath}`);
 
   const storage: ExtensionStorage = {
     get: () => undefined,
@@ -349,15 +412,20 @@ export function createCollabExtensionHost(
     filePath,
     fileName,
     embedded,
-    get readOnly() { return readOnly; },
+    get readOnly() { return readOnlySignal ? readOnlySignal.get() : readOnly; },
     get theme() { return getTheme ? getTheme() : 'auto'; },
     get isActive() { return isActive; },
     workspaceId,
+    workspacePath,
 
     onThemeChanged(callback: (theme: string) => void): () => void {
       return subscribeToThemeChanges ? subscribeToThemeChanges(callback) : () => {};
     },
     onReadOnlyChanged(callback: (readOnly: boolean) => void): () => void {
+      if (readOnlySignal) {
+        callback(readOnlySignal.get());
+        return readOnlySignal.subscribe(callback);
+      }
       callback(readOnly);
       return () => {};
     },
@@ -426,7 +494,7 @@ export function createCollabExtensionHost(
           () => flushCollaborativeContent(collaboration).then(() => undefined),
           {
             ownerToken: editorAPIOwnerToken,
-            priority: 'visible',
+            priority: editorAPIPriority,
           },
         );
       } else {

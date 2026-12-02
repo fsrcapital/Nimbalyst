@@ -85,6 +85,8 @@ export { deriveTrackerPersonalStateKey } from './trackerPersonalStateKey';
 export { deriveEncryptionKey, personalSyncEncryptionSalt } from './encryptionKey';
 export { setSyncImageCompressor } from './syncContentTruncator';
 export type { SyncImageCompressor } from './syncContentTruncator';
+export { setSyncLocalImageLoader } from './syncDisplayImages';
+export type { SyncLocalImageLoader } from './syncDisplayImages';
 
 export {
   setSyncClientInfo,
@@ -360,6 +362,7 @@ export type {
   TeamState,
   MemberInfo as TeamMemberInfo,
   DocIndexEntry as TeamDocIndexEntry,
+  DocumentPlacementOptions as TeamDocumentPlacementOptions,
   FolderNode,
 } from './teamSyncTypes';
 
@@ -372,4 +375,5 @@ export type {
   ProjectSyncFileUpdate,
   ProjectSyncManifestFile,
   ProjectSyncResponse,
+  ProjectFilePushOutcome,
 } from './ProjectSyncProvider';

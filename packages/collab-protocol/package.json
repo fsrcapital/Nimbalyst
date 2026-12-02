@@ -21,10 +21,10 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "prepare": "npm run build",
-    "typecheck": "tsc --noEmit"
+    "prepare": "pnpm run build",
+    "typecheck": "node ../../scripts/tsc-native.mjs --noEmit"
   },
   "devDependencies": {
-    "typescript": "^5.0.0"
+    "typescript": "^6.0.3"
   }
 }

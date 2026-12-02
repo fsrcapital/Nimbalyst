@@ -19,6 +19,7 @@ import React, { useCallback, useRef, useImperativeHandle, forwardRef, useEffect,
 import { useAtom, useSetAtom, useAtomValue } from 'jotai';
 import { store, registerInteractiveWidgetHost, unregisterInteractiveWidgetHost } from '@nimbalyst/runtime/store';
 import { isAgentProvider, type SessionData, type ChatAttachment, type TranscriptViewMessage } from '@nimbalyst/runtime/ai/server/types';
+import type { ExitPlanModeDeferral } from '@nimbalyst/runtime/ai/exitPlanModeDeferral';
 import { agentCapabilitiesForProviderType } from '@nimbalyst/runtime/ai/server/agentCapabilities';
 import type { ToolCallDiffLoadResult } from '@nimbalyst/runtime/ai/server/transcript';
 import { AgentTranscriptPanel } from '@nimbalyst/runtime/ui/AgentTranscript/components/AgentTranscriptPanel';
@@ -43,6 +44,7 @@ import { useDialog } from '../../contexts/DialogContext';
 import { FileGutter } from '../AIChat/FileGutter';
 import { recordClaudeActivity } from '../../store/listeners/claudeUsageListeners';
 import { recordCodexActivity } from '../../store/listeners/codexUsageListeners';
+import { revealOwnedTerminal } from '../../store/listeners/terminalRevealListeners';
 import { PendingReviewBanner } from '../AIChat/PendingReviewBanner';
 import { WakeupBanner } from '../AIChat/WakeupBanner';
 import { McpLockdownBanner } from '../AIChat/McpLockdownBanner';
@@ -77,6 +79,7 @@ import {
   sessionThinkingModeRawAtom,
   sessionOpenCodeRoleAtom,
   sessionLoadingAtom,
+  sessionLoadErrorAtom,
   sessionModeAtom,
   sessionModelAtom,
   sessionArchivedAtom,
@@ -106,7 +109,9 @@ import {
   loadInitialQueuedPrompts,
 } from '../../store';
 import { streamCompletionSignalAtom } from '../../store/atoms/sessionTranscript';
-import { convertToWorkstreamAtom, sessionPromptAdditionsAtom, sessionLastSubmitAtAtom, sessionDraftLocalModifiedAtAtom, nextOptimisticId } from '../../store/atoms/sessions';
+import { sessionBackgroundTasksAtom } from '../../store/atoms/sessionBackgroundTasks';
+import { sessionPromptAdditionsAtom, sessionLastSubmitAtAtom, sessionDraftLocalModifiedAtAtom, nextOptimisticId } from '../../store/atoms/sessions';
+import { sessionViewRetention } from '../../store/sessionViewRetention';
 import { clearAIInputHistoryAtom } from '../../store/atoms/aiInputUndo';
 import {
   cliTerminalExpandedAtom,
@@ -131,11 +136,15 @@ import { setAgentModeSettingsAtom, showPromptAdditionsAtom, hasExternalEditorAto
 import { supportsEffortLevel, supportsThinkingToggle, parseEffortLevel, resolveThinkingMode, type EffortLevel, type ThinkingMode } from '../../utils/modelUtils';
 import { buildPlanImplementationPrompt, resolvePlanFilePath } from '../../utils/pathUtils';
 import { resolveTranscriptClickPath } from '../../utils/resolveTranscriptClickPath';
+import { openAgentEditedPage } from '../../utils/agentEditedPage';
+import { saveSessionArchived } from '../../utils/saveSessionArchived';
 import { autoCommitEnabledAtom, setAutoCommitEnabledAtom } from '../../store/atoms/autoCommitAtoms';
+import { settingAtom } from '../../store/atoms/settingAtomFamily';
 import { diffPeekSizeAtom, setDiffPeekSizeAtom } from '../../store/atoms/diffPeekSizeAtoms';
 import { registerSessionWorkspace, loadInitialSessionFileState } from '../../store/listeners/fileStateListeners';
 import { sessionFileEditsAtom } from '../../store/atoms/sessionFiles';
 import { SESSION_PHASE_COLUMNS, setSessionPhaseAtom, type SessionPhase } from '../../store/atoms/sessionKanban';
+import { mergeRestoredPromptIntoDraft } from '../../../shared/restoredDraft';
 
 /**
  * Detect a metadata value that's the artifact of `{...stringValue, ...}` -
@@ -205,6 +214,7 @@ function makeOptimisticUserMessage(
     subagentId: null,
     mode,
     attachments,
+    optimistic: true,
   };
 }
 
@@ -369,6 +379,8 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
 }, ref) => {
   const posthog = usePostHog();
   const inputRef = useRef<AIInputRef>(null);
+  // Guards the await between Enter and the composer clearing against a second send.
+  const submittingRef = useRef(false);
   const transcriptPanelRef = useRef<{ scrollToMessage: (index: number) => void; scrollToTop: () => void }>(null);
   const loadToolCallDiffs = useCallback(
     (toolCallItemId: string, toolCallTimestamp?: number): Promise<ToolCallDiffLoadResult> =>
@@ -402,12 +414,14 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   const compactionSupport = agentCapabilitiesForProviderType(provider).compaction;
   const tokenUsage = useAtomValue(sessionTokenUsageAtom(sessionId));
   const isDataLoading = useAtomValue(sessionLoadingAtom(sessionId));
+  const loadError = useAtomValue(sessionLoadErrorAtom(sessionId));
   const chatShowToolCalls = useAtomValue(chatShowToolCallsAtom);
   const [aiMode, setAiMode] = useAtom(sessionModeAtom(sessionId));
   const [currentModel, setCurrentModel] = useAtom(sessionModelAtom(sessionId));
   const [isArchived, setIsArchived] = useAtom(sessionArchivedAtom(sessionId));
   const [isProcessing, setIsProcessing] = useAtom(sessionProcessingAtom(sessionId));
   const hasPendingInteractivePrompt = useAtomValue(sessionHasPendingInteractivePromptAtom(sessionId));
+  const backgroundTasks = useAtomValue(sessionBackgroundTasksAtom(sessionId));
   const worktreeId = useAtomValue(sessionWorktreeIdAtom(sessionId));
   const hasSessionData = useAtomValue(sessionLoadedAtom(sessionId));
   // NOTE: deliberately NOT subscribing to sessionUpdatedAtAtom. updatedAt churns
@@ -429,7 +443,6 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
 
   // Child session creation for "start new session" option
   const createChildSession = useSetAtom(createChildSessionAtom);
-  const convertToWorkstream = useSetAtom(convertToWorkstreamAtom);
   const sessionChildren = useAtomValue(sessionChildrenAtom(sessionId));
   const sessionParentId = useAtomValue(sessionParentIdAtom(sessionId));
   const defaultModel = useAtomValue(defaultAgentModelAtom);
@@ -746,6 +759,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   // Auto-commit setting
   const autoCommitEnabled = useAtomValue(autoCommitEnabledAtom);
   const setAutoCommitEnabled = useSetAtom(setAutoCommitEnabledAtom);
+  const usageLimitAutoResumeEnabled = useAtomValue(settingAtom('ai.usageLimitAutoResumeEnabled'));
 
   // Diff peek popover size (shared with git extension)
   const diffPeekSize = useAtomValue(diffPeekSizeAtom);
@@ -767,6 +781,9 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   // ============================================================
   // Load session data on mount
   // ============================================================
+  // Keep this session's messages resident while it is shown.
+  useEffect(() => (sessionId ? sessionViewRetention.acquire(sessionId) : undefined), [sessionId]);
+
   useEffect(() => {
     if (!sessionId || !workspacePath) return;
     if (!hasSessionData) {
@@ -875,7 +892,9 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         (sessionError.message.toLowerCase().includes('401 unauthorized') ||
          (sessionError.message.toLowerCase().includes('401') && sessionError.message.toLowerCase().includes('authentication')));
 
-      if (!isCodexOpenAIAuthError) {
+      // A usage-limit block is already saved as the rate-limit card, which
+      // carries the auto-resume switch; a local copy would show it twice.
+      if (!isCodexOpenAIAuthError && !sessionError.isUsageLimit) {
         // Add error as an assistant message so user can see what went wrong.
         // isCodexAuthRequired short-circuits the rendered text to a CTA widget
         // that opens the Codex auth section in settings; the raw error string
@@ -1296,6 +1315,30 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     const sessionRegistry = store.get(sessionRegistryAtom);
     message = expandSessionMentions(message, sessionRegistry);
 
+    // Record the prompt durably before the composer and its persisted draft
+    // are cleared. Setup before the provider logs the prompt can stall, and a
+    // quit during that stall used to lose the text. If this write fails, the
+    // draft is left alone and nothing is sent.
+    if (submittingRef.current) {
+      blocked('duplicate_prompt');
+      return;
+    }
+    submittingRef.current = true;
+    let submissionId: string;
+    try {
+      ({ submissionId } = await window.electronAPI.invoke('ai:recordPendingSubmission', sessionId, message) as { submissionId: string });
+    } catch (error) {
+      console.error('[SessionTranscript] Failed to record submission:', error);
+      updateSessionStore({
+        sessionId,
+        updates: { messages: [...messages, makeOptimisticError('Could not save your message, so it was not sent. Your text is still in the composer.')] },
+      });
+      blocked('submission_record_failed');
+      return;
+    } finally {
+      submittingRef.current = false;
+    }
+
     setLastSubmitAt(Date.now());
     setDraftInput('');
     setDraftAttachments([]);
@@ -1326,6 +1369,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         attachments: attachments.length > 0 ? attachments : undefined,
         mode: overrideMode,
         inputType: 'user' as const,
+        submissionId,
       };
 
       await window.electronAPI.invoke('ai:sendMessage', message, docContext, sessionId, workspacePath);
@@ -1348,6 +1392,12 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
           messages: [...messages, userMessage, errorMessage],
         },
       });
+      // Give the text back so a failed send can be retried, keeping anything
+      // typed since. The `prev` form reads the live draft, not the one above.
+      setDraftInput(prev => mergeRestoredPromptIntoDraft(prev, message));
+      if (attachments.length > 0) {
+        setDraftAttachments(prev => (prev && prev.length > 0 ? prev : attachments));
+      }
       setIsProcessing(false);
     }
   }, [sessionId, sessionData, isLoading, getEffectiveDocumentContext, aiMode, workspacePath, setDraftInput, setDraftAttachments, setLastSubmitAt, resetHistory, updateSessionStore, handleQueue, setIsProcessing, messages, sessionHasMessages, startedCliSessionId, mode, onClearSession, onClearAgentSession, clearAIInputHistory, provider, recordClaudeActivity, agentResumeNeeded]);
@@ -1388,6 +1438,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
           actionLabel: action.label,
           config: {
             model: action.config.model,
+            effort: action.config.effort,
             foreground: action.config.foreground,
             autoSubmit: action.config.autoSubmit,
             worktree: action.config.worktree,
@@ -1469,7 +1520,14 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     return !!registration?.supportsTranscriptEmbed;
   }, []);
 
+  // Read through a ref so handleCompact keeps its identity across message
+  // updates; it is threaded down to every transcript row, and a new identity
+  // per streamed frame would defeat the row memoization.
+  const compactStateRef = useRef({ sessionData, messages });
+  compactStateRef.current = { sessionData, messages };
+
   const handleCompact = useCallback(async () => {
+    const { sessionData, messages } = compactStateRef.current;
     if (!sessionData) return;
 
     // Phase 4: the provider's declared capability chooses the mechanism. This
@@ -1517,7 +1575,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     } catch (error) {
       console.error('[SessionTranscript] Failed to send /compact command:', error);
     }
-  }, [sessionId, sessionData, messages, getEffectiveDocumentContext, aiMode, workspacePath, updateSessionStore, compactionSupport]);
+  }, [sessionId, getEffectiveDocumentContext, aiMode, workspacePath, updateSessionStore, compactionSupport]);
 
   const handleTodoClick = useCallback((todo: TodoItem) => {
     onTodoClick?.(todo);
@@ -1569,22 +1627,16 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   }, [sessionId, workspacePath]);
 
   const handleCloseAndArchive = useCallback(async () => {
-    try {
-      await window.electronAPI.invoke('sessions:update-metadata', sessionId, { isArchived: true });
-      setIsArchived(true);
-      onCloseAndArchive?.(sessionId);
-    } catch (error) {
-      console.error('[SessionTranscript] Failed to archive session:', error);
-    }
+    // The helper shows an error message itself if the save fails. Stop here so the screen never says "archived" when it was not saved.
+    if (!(await saveSessionArchived(sessionId, true))) return;
+    setIsArchived(true);
+    onCloseAndArchive?.(sessionId);
   }, [sessionId, setIsArchived, onCloseAndArchive]);
 
   const handleUnarchive = useCallback(async () => {
-    try {
-      await window.electronAPI.invoke('sessions:update-metadata', sessionId, { isArchived: false });
-      setIsArchived(false);
-    } catch (error) {
-      console.error('[SessionTranscript] Failed to unarchive session:', error);
-    }
+    // Same rule as above: if the save fails, the helper shows the error and we change nothing on screen.
+    if (!(await saveSessionArchived(sessionId, false))) return;
+    setIsArchived(false);
   }, [sessionId, setIsArchived]);
 
   const handleAIModeChange = useCallback(async (newMode: AIMode) => {
@@ -1711,13 +1763,15 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     }));
   }, [workspacePath]);
 
-  const stopExitPlanModeSession = useCallback(async (requestId: string, confirmSessionId: string) => {
+  // deferredTo is set when the plan is implemented in another session; the
+  // provider records it in the tool result so the plan card says so.
+  const stopExitPlanModeSession = useCallback(async (requestId: string, confirmSessionId: string, deferredTo?: ExitPlanModeDeferral) => {
     // Mark the prompt as cancelled in DB so it doesn't reappear
     await respondToPrompt({
       sessionId: confirmSessionId,
       promptId: requestId,
       promptType: 'exit_plan_mode_request',
-      response: { approved: false, cancelled: true },
+      response: { approved: false, cancelled: true, deferredTo },
     });
 
     // Cancel the entire agent session - this will abort the waiting ExitPlanMode request
@@ -1726,45 +1780,15 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
 
   // Handler for "Start new session to implement" option
   // Creates a new session and opens it with a populated draft before stopping the current plan session.
-  // For worktree sessions: creates a new session in the same worktree (no parent-child hierarchy)
-  // For regular sessions: creates a workstream hierarchy (converts to workstream if needed)
+  // The implementation session stays under the planning session in the same container.
   const handleExitPlanModeStartNewSession = useCallback(async (requestId: string, confirmSessionId: string, planFilePath: string) => {
     try {
-      let newSessionId: string | null = null;
-
-      // Check if we're in a worktree session
-      if (worktreeId && onCreateWorktreeSession) {
-        // Worktree sessions: create a new session in the same worktree (NOT a workstream)
-        // This avoids creating workstreams-within-worktrees which is not supported
-        console.log('[SessionTranscript] Creating new session in worktree:', worktreeId);
-        newSessionId = await onCreateWorktreeSession(worktreeId);
-      } else {
-        // Regular sessions: use workstream hierarchy logic
-        const hasChildren = sessionChildren.length > 0;
-
-        if (hasChildren || sessionParentId) {
-          // Already part of a workstream hierarchy - create a child of the appropriate parent
-          // If sessionParentId exists, we're a child session - create sibling under the same parent
-          // If hasChildren, we're the root - create child under us
-          const parentId = sessionParentId || confirmSessionId;
-          newSessionId = await createChildSession({
-            parentSessionId: parentId,
-            workspacePath: workspacePath || '',
-            provider: 'claude-code',
-            model: defaultModel,
-          });
-        } else {
-          // Single session - convert to workstream first, which creates a sibling session
-          const result = await convertToWorkstream({
-            sessionId: confirmSessionId,
-            workspacePath: workspacePath || '',
-            model: defaultModel,
-          });
-          if (result?.siblingId) {
-            newSessionId = result.siblingId;
-          }
-        }
-      }
+      const newSessionId = await createChildSession({
+        parentSessionId: confirmSessionId,
+        workspacePath: workspacePath || '',
+        provider: 'claude-code',
+        model: defaultModel,
+      });
 
       if (!newSessionId) {
         console.error('[SessionTranscript] Failed to create new implementation session');
@@ -1783,7 +1807,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       });
 
       openSessionWithDraft(newSessionId, implementationPrompt);
-      await stopExitPlanModeSession(requestId, confirmSessionId);
+      await stopExitPlanModeSession(requestId, confirmSessionId, { kind: 'session' });
 
       posthog?.capture('exit_plan_mode_response', {
         decision: 'start_new_session',
@@ -1794,7 +1818,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     } catch (error) {
       console.error('[SessionTranscript] Failed to start new session for implementation:', error);
     }
-  }, [sessionChildren, sessionParentId, workspacePath, worktreeId, onCreateWorktreeSession, createChildSession, convertToWorkstream, sessionWorktreePath, posthog, defaultModel, openSessionWithDraft, stopExitPlanModeSession]);
+  }, [sessionChildren, sessionParentId, workspacePath, worktreeId, onCreateWorktreeSession, createChildSession, sessionWorktreePath, posthog, defaultModel, openSessionWithDraft, stopExitPlanModeSession]);
 
   const handleExitPlanModeCancel = useCallback(async (requestId: string, confirmSessionId: string) => {
     try {
@@ -1959,6 +1983,13 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       autoCommitEnabled,
       setAutoCommitEnabled: (enabled: boolean) => {
         setAutoCommitEnabled(enabled);
+      },
+
+      // Usage-limit auto-resume (the rate-limit card's switch)
+      usageLimitAutoResumeEnabled,
+      setUsageLimitAutoResume: async (enabled: boolean, resetsAtMs: number | null) => {
+        const current = workspacePath && resetsAtMs != null ? { sessionId, workspacePath, resetsAtMs } : undefined;
+        await window.electronAPI.invoke('wakeup:set-usage-limit-auto-resume', enabled, current);
       },
 
       // Git commit operations
@@ -2206,6 +2237,8 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
           await window.electronAPI.invoke('workspace:open-file', { workspacePath, filePath });
         }
       },
+      openPage: (uri: string) => openAgentEditedPage(uri, workspacePath || ''),
+      revealCommandTerminal: (owner) => revealOwnedTerminal({ workspacePath: workspacePath || '', ...owner }),
       trackEvent: (eventName: string, properties?: Record<string, unknown>) => {
         posthog?.capture(eventName, properties);
       },
@@ -2221,6 +2254,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       get workspacePath() { return liveHostRef.current?.workspacePath ?? (workspacePath || ''); },
       get worktreeId() { return liveHostRef.current?.worktreeId ?? worktreeId; },
       get autoCommitEnabled() { return liveHostRef.current?.autoCommitEnabled ?? false; },
+      get usageLimitAutoResumeEnabled() { return liveHostRef.current?.usageLimitAutoResumeEnabled ?? false; },
       get diffPeekSize() { return getDiffPeekSizeForInteractiveWidgetHost(liveHostRef.current); },
       askUserQuestionSubmit: (...args) => liveHostRef.current!.askUserQuestionSubmit(...args),
       askUserQuestionCancel: (...args) => liveHostRef.current!.askUserQuestionCancel(...args),
@@ -2238,6 +2272,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       renderFeedbackArtifactPreview: (...args) => liveHostRef.current!.renderFeedbackArtifactPreview!(...args),
       renderFeedbackArtifactPopover: (...args) => liveHostRef.current!.renderFeedbackArtifactPopover!(...args),
       setAutoCommitEnabled: (...args) => liveHostRef.current!.setAutoCommitEnabled(...args),
+      setUsageLimitAutoResume: (...args) => liveHostRef.current!.setUsageLimitAutoResume!(...args),
       gitCommit: (...args) => liveHostRef.current!.gitCommit(...args),
       gitCommitCancel: (...args) => liveHostRef.current!.gitCommitCancel(...args),
       gitFileDiff: (...args) => liveHostRef.current!.gitFileDiff!(...args),
@@ -2247,6 +2282,8 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       retryAttachmentStaging: (...args) => liveHostRef.current!.retryAttachmentStaging!(...args),
       openAttachmentSettings: (...args) => liveHostRef.current!.openAttachmentSettings!(...args),
       openFile: (...args) => liveHostRef.current!.openFile(...args),
+      openPage: (...args) => liveHostRef.current!.openPage!(...args),
+      revealCommandTerminal: (...args) => liveHostRef.current!.revealCommandTerminal!(...args),
       trackEvent: (...args) => liveHostRef.current!.trackEvent(...args),
     };
 
@@ -2519,6 +2556,26 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
 
   // Loading state
   if (!sessionData) {
+    if (!isDataLoading && loadError) {
+      return (
+        <div
+          className="session-load-error flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[var(--nim-text-muted)]"
+          data-session-id={sessionId}
+        >
+          <div className="session-load-error-title text-[var(--nim-text)]">Couldn't load this session</div>
+          <div className="session-load-error-detail max-w-[560px] break-words text-xs select-text">{loadError}</div>
+          <button
+            type="button"
+            className="session-load-error-retry nim-btn-secondary px-3 py-1.5 rounded text-sm"
+            onClick={() => {
+              if (workspacePath) loadSessionData({ sessionId, workspacePath });
+            }}
+          >
+            Try again
+          </button>
+        </div>
+      );
+    }
     return (
       <div
         style={{
@@ -2612,6 +2669,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
             promptAdditions={showPromptAdditions ? promptAdditions : null}
             currentTeammates={transcriptTeammates}
             waitingForNoun={waitingForNoun}
+            backgroundTasks={isProcessing && backgroundTasks?.length ? backgroundTasks : undefined}
             appStartTime={appStartTime ?? undefined}
             renderEmbeddedFile={renderEmbeddedFile}
             canEmbedFile={canEmbedFile}
@@ -2886,6 +2944,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         onQueue={handleQueue}
         queueCount={queuedPrompts.length}
         currentFilePath={currentFilePath}
+        currentFileName={documentContext?.fileName}
         onLaunchActionInNewSession={handleLaunchActionInNewSession}
       />
     </div>

@@ -41,7 +41,9 @@ export interface SQLiteStoreAdapterOptions {
  * translator can't fold them in.
  */
 export interface StoreDbAdapter {
+  readonly dialect?: 'sqlite';
   query<T = unknown>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
+  runTransaction(statements: Array<{ sql: string; params?: any[]; expectedRows?: number }>): Promise<void>;
 
   /**
    * Full-text search over `ai_agent_messages.content`. Returns ranked
@@ -99,6 +101,8 @@ export function createSQLiteStoreAdapter(
   _opts: SQLiteStoreAdapterOptions = {},
 ): StoreDbAdapter {
   return {
+    dialect: 'sqlite',
+    runTransaction: (statements) => db.runTransaction(statements),
     async query<T = unknown>(sql: string, params: unknown[] = []): Promise<{ rows: T[] }> {
       // SQLiteDatabase.adaptSqlForSQLite handles dialect translation
       // internally via dialectTranslator. This adapter is a thin pass-through
@@ -213,7 +217,7 @@ export function createSQLiteStoreAdapter(
                    FROM ai_sessions AS s
                    LEFT JOIN worktrees AS w ON s.worktree_id = w.id
                    WHERE s.workspace_id = $wid
-                     AND LOWER(COALESCE(s.title, '')) LIKE $needle
+                     AND unicode_lower(COALESCE(s.title, '')) LIKE $needle
                      ${archiveClause}`;
       const { rows } = await db.query<{ session_id: string; rank: number }>(sql, [
         { wid: workspaceId, needle: `%${query.toLowerCase()}%` },

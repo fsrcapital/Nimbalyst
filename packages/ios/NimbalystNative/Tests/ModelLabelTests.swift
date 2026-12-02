@@ -9,22 +9,33 @@ final class ModelLabelTests: XCTestCase {
     // MARK: - Claude Code
 
     func testClaudeCodeCanonicalVariants() {
-        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:fable"), "Fable 5")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:fable"), "Fable 5.2")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:opus"), "Opus 5.5")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:sonnet"), "Sonnet 5.5")
-        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:sonnet-5"), "Sonnet 5")
-        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:haiku"), "Haiku 4.5")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:haiku"), "Haiku 5.5")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:haiku-4-5"), "Haiku 4.5")
     }
 
     func testClaudeCodeExtendedContextVariants() {
-        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:fable-1m"), "Fable 5")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:fable-1m"), "Fable 5.2")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:opus-1m"), "Opus 5.5")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:sonnet-1m"), "Sonnet 5.5")
     }
 
     func testClaudeCodeFableAliasVariants() {
-        // `fable-5` is accepted as an input alias for `fable` on desktop.
+        // `fable-5-1` and `fable-5` are pinned previous generations; `fable-5-2` is an alias for `fable`.
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:fable-5"), "Fable 5")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:fable-5-1"), "Fable 5.1")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code", model: "claude-code:fable-5-2"), "Fable 5.2")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-fable-5-2"), "Fable 5.2")
+    }
+
+    func testClaudeCodeSonnet55AndPinnedSonnet5() {
+        for provider in ["claude-code", "claude-code-cli"] {
+            XCTAssertEqual(ModelLabel.shortLabel(provider: provider, model: "\(provider):sonnet-5-5"), "Sonnet 5.5")
+            XCTAssertEqual(ModelLabel.shortLabel(provider: provider, model: "\(provider):sonnet-5"), "Sonnet 5")
+            XCTAssertEqual(ModelLabel.shortLabel(provider: provider, model: "\(provider):sonnet-5-1m"), "Sonnet 5")
+        }
     }
 
     func testClaudeCodeOpus55AndPinnedOpus5() {
@@ -67,11 +78,10 @@ final class ModelLabelTests: XCTestCase {
     func testClaudeCodeCliVariantsMatchAgent() {
         // The subscription CLI shares the variant set with the SDK provider, so
         // the model badge resolves the same way (must NOT collapse to Sonnet).
-        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code-cli", model: "claude-code-cli:fable"), "Fable 5")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code-cli", model: "claude-code-cli:fable"), "Fable 5.2")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code-cli", model: "claude-code-cli:opus"), "Opus 5.5")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code-cli", model: "claude-code-cli:opus-1m"), "Opus 5.5")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code-cli", model: "claude-code-cli:sonnet-1m"), "Sonnet 5.5")
-        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code-cli", model: "claude-code-cli:sonnet-5"), "Sonnet 5")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude-code-cli", model: "claude-code-cli:opus-4-6"), "Opus 4.6")
     }
 
@@ -86,8 +96,9 @@ final class ModelLabelTests: XCTestCase {
     func testClaudeApiKnownModels() {
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-fable-5"), "Fable 5")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-opus-5"), "Opus 5")
-        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-sonnet-5"), "Sonnet 5")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-sonnet-5-5"), "Sonnet 5.5")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-haiku-5-5"), "Haiku 5.5")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-sonnet-5"), "Sonnet 5")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-opus-4-7"), "Opus 4.7")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-sonnet-4-6"), "Sonnet 4.6")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "claude", model: "claude:claude-3-7-sonnet-20250219"), "Sonnet 3.7")
@@ -115,6 +126,8 @@ final class ModelLabelTests: XCTestCase {
 
     func testCodexIncludesUnderlyingModel() {
         XCTAssertEqual(ModelLabel.shortLabel(provider: "openai-codex", model: "openai-codex:gpt-5.4"), "Codex GPT-5.4")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "openai-codex", model: "openai-codex:gpt-6.2-sol"), "Codex GPT-6.2 Sol")
+        XCTAssertEqual(ModelLabel.shortLabel(provider: "openai-codex", model: "openai-codex:gpt-6.2-astra"), "Codex GPT-6.2 Astra")
         XCTAssertEqual(ModelLabel.shortLabel(provider: "openai-codex", model: "openai-codex:gpt-5-mini"), "Codex GPT-5 Mini")
     }
 

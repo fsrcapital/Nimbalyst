@@ -10,7 +10,7 @@ import type { ParseContext } from "@nimbalyst/runtime/ai/server/transcript/parse
 vi.mock("node:fs/promises", { spy: true });
 let dir: string;
 let source: CodexSource;
-const cwd = "/workspace/project";
+const cwd = path.resolve("/workspace/project");
 const timestamp = "2026-09-14T10:00:00.000Z";
 beforeEach(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), "external-codex-"));
@@ -240,7 +240,7 @@ it("reads forked rollout history across restart without accepting unrelated iden
   await expect(drain(source, ref, rest.cursor)).rejects.toThrow("identity changed");
   await fs.writeFile(file, header + parent.replace('"parent"', '"unrelated"') + message);
   await expect(drain(source, ref)).rejects.toThrow("identity changed");
-  await fs.writeFile(file, header + parent.replace(cwd, "/foreign") + message);
+  await fs.writeFile(file, header + parent.replace(JSON.stringify(cwd), JSON.stringify("/foreign")) + message);
   await expect(drain(source, ref)).rejects.toThrow("cwd changed");
 });
 
@@ -290,6 +290,33 @@ it("does not reread a rejected foreign header on every append, but invalidates o
   );
   expect(await source.discover(cwd)).toMatchObject([{ externalId: "local" }]);
   expect(reads).toHaveBeenCalledTimes(2);
+});
+it("skips subagent rollouts such as auto-review guardian threads without rereading them", async () => {
+  const file = path.join(dir, "2026/09/14/rollout-guardian.jsonl");
+  await fs.writeFile(
+    file,
+    JSON.stringify({
+      type: "session_meta",
+      payload: {
+        id: "guardian",
+        parent_thread_id: "parent",
+        cwd,
+        source: { subagent: { other: "guardian" } },
+        thread_source: "guardian_review",
+      },
+    }) + "\n"
+  );
+  const reads = vi.spyOn(reader, "readJsonl");
+  expect(await source.discover(cwd)).toEqual([]);
+  await fs.appendFile(file, '{"type":"event_msg","payload":{}}\n');
+  expect(await source.discover(cwd)).toEqual([]);
+  expect(reads).toHaveBeenCalledTimes(1);
+  await expect(
+    source.readSince(
+      { providerId: "openai-codex", externalId: "guardian", workspacePath: cwd, filePath: file, updatedAt: 0 },
+      null
+    )
+  ).rejects.toThrow();
 });
 it("maps current ordinal rollouts to the same canonical command/file/MCP output as live app-server items", async () => {
   await source.dispose();
@@ -426,7 +453,7 @@ it("separates bounded live date discovery from all-workspace historical manual p
     if (!page.hasMore) break;
   }
   expect(sessions).toMatchObject([
-    { externalId: "old", workspacePath: "/historical", title: "Old prompt..." },
+    { externalId: "old", workspacePath: path.resolve("/historical"), title: "Old prompt..." },
   ]);
   expect(
     (await source.readSince(sessions[0], null, { includeFinalLine: true }))
@@ -881,6 +908,64 @@ it("finds the first prompt after a large header across bounded reads and preserv
   expect(next.title ?? title).toBe(title);
 });
 
+it("titles a rollout from the first real prompt, skipping injected environment and AGENTS.md context (GitHub #1825)", async () => {
+  const file = path.join(dir, "2026/09/14/rollout-injected.jsonl");
+  const line = (value: unknown) => JSON.stringify(value) + "\n";
+  const user = (...texts: string[]) =>
+    line({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: texts.map((text) => ({ type: "input_text", text })),
+      },
+    });
+  await fs.writeFile(
+    file,
+    line({ type: "session_meta", payload: { id: "injected", cwd } }) +
+      user(
+        "# AGENTS.md instructions for /workspace/project\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>",
+        "<environment_context>\n  <cwd>/workspace/project</cwd>\n</environment_context>"
+      ) +
+      user("<environment_context>\n  <current_date>2026-09-14</current_date>\n</environment_context>") +
+      user("Fix the login bug")
+  );
+  const ref = (await source.identify(file, [cwd]))!;
+  expect(ref.title).toBe("Fix the login bug...");
+  let cursor = null;
+  let title: string | undefined;
+  for (let i = 0; i < 10; i++) {
+    const page = await source.readSince(ref, cursor);
+    cursor = page.cursor;
+    title = page.title ?? title;
+    if (!page.hasMore) break;
+  }
+  expect(title).toBe("Fix the login bug...");
+});
+
+it("keeps the prompt that follows an injected preamble in the same text block (GitHub #1825)", async () => {
+  const file = path.join(dir, "2026/09/14/rollout-combined.jsonl");
+  const line = (value: unknown) => JSON.stringify(value) + "\n";
+  await fs.writeFile(
+    file,
+    line({ type: "session_meta", payload: { id: "combined", cwd } }) +
+      line({
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: "<environment_context>\n  <cwd>/workspace/project</cwd>\n</environment_context>\nFix login",
+            },
+          ],
+        },
+      })
+  );
+  expect((await source.identify(file, [cwd]))!.title).toBe("Fix login...");
+});
+
 it("reuses accepted headers on append and revalidates rewritten cwd and symlink paths", async () => {
   const file = path.join(dir, "2026/09/14/rollout-cache.jsonl");
   const header =
@@ -917,7 +1002,7 @@ it("reuses accepted headers on append and revalidates rewritten cwd and symlink 
   expect(readBytes).toBeLessThan(50 * 1024);
   await fs.writeFile(
     file,
-    header.replace(cwd, "/foreign/workspace") + "\n".repeat(100)
+    header.replace(JSON.stringify(cwd), JSON.stringify("/foreign/workspace")) + "\n".repeat(100)
   );
   await expect(source.readSince(ref, first.cursor)).rejects.toThrow(
     "validation"

@@ -2,10 +2,12 @@ import { handleConsumeSessionInbox } from './tools/consumeSessionInbox';
 import { createBotGatewayHttpHandler } from './botGatewayHttp';
 import { isBotGatewayPath } from './botGateway';
 import { getBotAccess } from '../services/botAccessStore';
+import { getSessionWebhooks, startSessionWebhooks, stopSessionWebhooks } from '../services/sessionWebhookStore';
 import type { RemoteGatewayDependencies } from './remoteGateway';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { connectMcpTransport } from "./connectMcpTransport";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -20,8 +22,13 @@ import { getMostRecentlyFocusedWorkspaceWindow, windowStates, windowFocusOrder }
 import { windows } from "../window/windowState";
 import { workspaceToWindowMap } from "./mcpWorkspaceResolver";
 import { requireMcpAuth } from "./mcpAuth";
+import { closeMcpRemoteGatewayIfStarted, getMcpRemoteGateway } from "../services/mcpOAuth";
+import { handleGatewayRequest, isGatewayPath } from "../services/mcpOAuth/gatewayRoute";
 import { getAllowedClipOrigin, hasAllowedClipContentType } from "./clipRequestGuards";
+import { pickClipTarget } from "./clipTarget";
+import { loadFileIntoWindow } from "../file/FileOperations";
 import { withTrackerSchemaWorkspace } from "../services/tracker/trackerSchemaScope";
+import { logger } from "../utils/logger";
 import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AISessionsRepository";
 import { getCredentials } from "../services/CredentialService";
 import { loadViewMessages } from "../utils/transcriptHelpers";
@@ -50,7 +57,7 @@ import {
   registerWorkspaceMappingForConnection,
   ExtensionToolDefinition,
 } from "./mcpWorkspaceResolver";
-import { handleBackendTool, isBackendTool } from "./tools/backendToolHandler";
+import { filterBackendToolsForSession, handleBackendTool, isBackendTool } from "./tools/backendToolHandler";
 import { setBackendToolsChangeNotifier } from "./backendToolRegistry";
 
 // Tool handlers + schemas
@@ -75,10 +82,15 @@ import {
 } from "./tools/canvasWorkingSetToolHandlers";
 import {
   handleCreateSharedDoc,
+  handleImportFileToPages,
   handleCreateSharedFolder,
   handleMoveSharedItem,
   handleRenameSharedItem,
   handleDeleteSharedItem,
+  handleListPages,
+  handleSearchPages,
+  handleSetPageType,
+  handleSetPageFields,
   getCollabIndexToolSchemas,
 } from "./tools/collabIndexToolHandlers";
 import {
@@ -326,13 +338,19 @@ const remoteGatewayDependencies: RemoteGatewayDependencies = {
 const routeRemoteGatewayRequest = createRemoteGatewayRouter(remoteGatewayDependencies);
 const handleBotGatewayHttp = createBotGatewayHttpHandler(getBotAccess, (bot) => ({
   ...remoteGatewayDependencies,
-  createSession: (workspacePath, input) => MetaAgentService.getInstance().createRemoteSession(workspacePath, input, {
+  createSession: (workspacePath, input, onCreated) => MetaAgentService.getInstance().createRemoteSession(workspacePath, input, {
     actor: 'agent', origin: 'automation', originConversationId: `bot:${bot.id}`,
-  }),
+  }, onCreated),
+  getSessionResult: async (workspacePath, sessionId) => {
+    const live = await MetaAgentService.getInstance().getBotSessionResult(workspacePath, sessionId);
+    const snapshot = getSessionWebhooks().snapshot(sessionId);
+    return { ...live, status: live.state, lastResponse: live.latestResponse, resultRevision: snapshot?.resultRevision ?? 0, requestId: snapshot?.requestId ?? null,
+      eventResult: snapshot };
+  },
   sendPrompt: async (workspacePath, sessionId, prompt) => parseToolJson(
     await dispatchMetaAgentTool('send_prompt', `bot:${bot.id}`, workspacePath, { sessionId, prompt }),
   ),
-}));
+}), getSessionWebhooks);
 
 // Store the HTTP server instance
 let httpServerInstance: any = null;
@@ -429,6 +447,7 @@ export async function cleanupMcpServer() {
 }
 
 export async function shutdownHttpServer(): Promise<void> {
+  stopSessionWebhooks();
   if (!httpServerInstance) {
     return;
   }
@@ -437,6 +456,13 @@ export async function shutdownHttpServer(): Promise<void> {
     await cleanupMcpServer();
   } catch (error) {
     console.error("[MCP Server] Error cleaning up transports:", error);
+  }
+
+  try {
+    // Upstream SSE connections the remote-MCP gateway holds open.
+    await closeMcpRemoteGatewayIfStarted();
+  } catch (error) {
+    console.error("[MCP Server] Error closing remote MCP gateway sessions:", error);
   }
 
   return new Promise((resolve) => {
@@ -522,6 +548,11 @@ export async function startMcpHttpServer(
   }
 
   httpServerInstance = httpServer;
+  startSessionWebhooks(async (workspacePath, sessionId, type) => {
+    const result = await MetaAgentService.getInstance().getBotSessionResult(workspacePath, sessionId);
+    if (type !== 'needs_input' && ((type !== 'cancelled' && result.hasQueuedWork && result.state !== 'waiting_for_input') || result.state === 'running')) return null;
+    return result;
+  });
   return { httpServer, port };
 }
 
@@ -609,9 +640,11 @@ function createSharedMcpServer(
       );
       // Backend-module-registered tools (executed by the module, not the
       // renderer) live in a parallel registry; merge them in for this endpoint.
-      const backendTools = await getAvailableBackendTools(
-        workspacePath,
-        currentFilePath
+      // This server serves one Nimbalyst session, so owned-sessions tools are
+      // filtered for that session here (the registry itself is per workspace).
+      const backendTools = await filterBackendToolsForSession(
+        await getAvailableBackendTools(workspacePath, currentFilePath),
+        sessionId
       );
       allTools = [
         ...selectExtensionToolsForEndpoint(extensionTools, endpoint.extensionShortName),
@@ -682,12 +715,7 @@ function createSharedMcpServer(
   // abort signal so a cancelled call tears its waiter down (#1341).
   server.setRequestHandler(CallToolRequestSchema, withTrackerSchemaWorkspace(workspacePath, async (request: any, extra: any) => {
     const { name, arguments: args } = request.params;
-    if (request.params._meta) {
-      console.log(
-        `[MCP Server] Tool called: ${name}, _meta:`,
-        JSON.stringify(request.params._meta)
-      );
-    }
+    logger.mcp.debug(`[MCP Server] Tool called: ${name}`);
 
     // Strip MCP server prefix if present
     const toolName = name.replace(/^mcp__nimbalyst__/, "");
@@ -735,6 +763,9 @@ function createSharedMcpServer(
         case "createSharedFolder":
           return handleCreateSharedFolder(args, workspacePath);
 
+        case "importFileToPages":
+          return handleImportFileToPages(args, workspacePath);
+
         case "moveSharedItem":
           return handleMoveSharedItem(args, workspacePath);
 
@@ -743,6 +774,18 @@ function createSharedMcpServer(
 
         case "deleteSharedItem":
           return handleDeleteSharedItem(args, workspacePath);
+
+        case "listPages":
+          return handleListPages(args, workspacePath);
+
+        case "searchPages":
+          return handleSearchPages(args, workspacePath);
+
+        case "setPageType":
+          return handleSetPageType(args, workspacePath);
+
+        case "setPageFields":
+          return handleSetPageFields(args, workspacePath);
 
         case "findOrgMembers":
           return handleFindOrgMembers(args, workspacePath);
@@ -883,7 +926,10 @@ function createSharedMcpServer(
           if (workspacePath) {
             const resolvedBackendWs = await resolveBackendWorkspacePath(workspacePath);
             if (isBackendTool(toolName, resolvedBackendWs)) {
-              return handleBackendTool(toolName, name, args, resolvedBackendWs);
+              return handleBackendTool(toolName, name, args, resolvedBackendWs, {
+                sessionId: sessionId ?? null,
+                caller: "agent",
+              });
             }
           }
           return handleExtensionTool(toolName, name, args, sessionId, workspacePath);
@@ -1106,6 +1152,14 @@ async function tryCreateServer(port: number): Promise<any> {
           return;
         }
 
+        // Remote MCP gateway (docs/MCP_OAUTH.md): forwards to a configured
+        // remote server and attaches its credential, so the credential never
+        // reaches the CLI. Gated by the same per-launch bearer as /mcp.
+        if (isGatewayPath(pathname)) {
+          await handleGatewayRequest(getMcpRemoteGateway(), req, res, pathname);
+          return;
+        }
+
         // Issue #146: every non-OPTIONS request to an /mcp endpoint must carry
         // the per-launch bearer token. /clip stays open below (intentional, per
         // plan: web-clipper extension fires from the user's browser).
@@ -1209,20 +1263,18 @@ async function tryCreateServer(port: number): Promise<any> {
             serversByWorkspace.get(workspacePath)!.add(server);
           }
 
-          server
-            .connect(transport)
-            .then(() => {
-              transport.onclose = () => {
-                clearInterval(keepaliveInterval);
-                activeTransports.delete(transport.sessionId);
-                if (sessionId) {
-                  serverByNimbalystSession.delete(sessionId);
-                }
-                if (workspacePath) {
-                  serversByWorkspace.get(workspacePath)?.delete(server);
-                }
-              };
-            })
+          // The close handler goes in before connect(), or it replaces the
+          // wrapper that aborts in-flight tool handlers when the stream drops.
+          connectMcpTransport(server, transport, () => {
+            clearInterval(keepaliveInterval);
+            activeTransports.delete(transport.sessionId);
+            if (sessionId) {
+              serverByNimbalystSession.delete(sessionId);
+            }
+            if (workspacePath) {
+              serversByWorkspace.get(workspacePath)?.delete(server);
+            }
+          })
             .catch((error) => {
               console.error("[MCP Server] Connection error:", error);
               clearInterval(keepaliveInterval);
@@ -1438,28 +1490,23 @@ async function tryCreateServer(port: number): Promise<any> {
             return;
           }
 
-          // Find the most recently focused workspace window.
-          // windowStates and windows Maps are keyed by custom windowId (not BrowserWindow.id).
-          // Pick the workspace window with the highest focus order.
-          let targetWindowId: number | null = null;
-          let targetWindow: BrowserWindow | null = null;
-          let workspacePath: string | null = null;
-          let bestFocusOrder = -1;
-
-          for (const [wid, state] of windowStates) {
-            if (state?.workspacePath && (state.mode === 'workspace' || state.mode === 'agentic-coding')) {
-              const fo = windowFocusOrder.get(wid) || 0;
-              if (fo > bestFocusOrder) {
-                const win = windows.get(wid);
-                if (win && !win.isDestroyed()) {
-                  bestFocusOrder = fo;
-                  targetWindowId = wid;
-                  targetWindow = win;
-                  workspacePath = state.workspacePath;
-                }
-              }
-            }
-          }
+          // Save into the project showing in the most recently focused
+          // workspace window. windowStates and windows Maps are keyed by
+          // custom windowId (not BrowserWindow.id).
+          const target = pickClipTarget(
+            [...windowStates].map(([windowId, state]) => ({
+              windowId,
+              mode: state?.mode,
+              workspacePath: state?.workspacePath,
+              activeWorkspacePath: state?.activeWorkspacePath,
+              focusOrder: windowFocusOrder.get(windowId) || 0,
+            })).filter((candidate) => {
+              const win = windows.get(candidate.windowId);
+              return !!win && !win.isDestroyed();
+            }),
+          );
+          const targetWindow = target ? windows.get(target.windowId) ?? null : null;
+          const workspacePath = target?.workspacePath ?? null;
 
           if (!workspacePath || !targetWindow) {
             res.writeHead(400);
@@ -1505,8 +1552,8 @@ async function tryCreateServer(port: number): Promise<any> {
           fs.writeFileSync(finalPath, `${frontmatter}\n\n${content}`, "utf-8");
           console.log(`[Clip] Saved: ${finalPath}`);
 
-          // Open the file in the target window
-          targetWindow!.webContents.send("open-document", { path: finalPath });
+          // Open the file in the target window, in the project it was saved to
+          loadFileIntoWindow(targetWindow, finalPath, workspacePath);
 
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ success: true, path: finalPath }));

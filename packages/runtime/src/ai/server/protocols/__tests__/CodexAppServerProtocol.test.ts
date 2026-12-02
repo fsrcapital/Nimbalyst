@@ -1,3 +1,4 @@
+import path from 'node:path';
 // @vitest-environment node
 import {setCodexShellTrackingHost} from '../codexAppServer/shellTracking';
 // Unit tests for CodexAppServerProtocol against a mock JSON-RPC peer.
@@ -9,6 +10,7 @@ import {setCodexShellTrackingHost} from '../codexAppServer/shellTracking';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import approvalCaptures from './fixtures/codexAppServerApprovals.captured.json';
 
 // IMPORTANT: mock `node:child_process` BEFORE importing the protocol so the
 // module under test picks up the stub.
@@ -28,7 +30,8 @@ vi.mock('../codexAppServer/codexAppServerBinary', () => ({
   getCodexVendorPathEntries: () => [],
 }));
 
-import { CodexAppServerProtocol } from '../CodexAppServerProtocol';
+import { CodexAppServerProtocol, type CodexAppServerHostBindings } from '../CodexAppServerProtocol';
+import { resolveCodexPermissionProfile } from '../codexPermissionProfile';
 import type { ProtocolEvent } from '../ProtocolInterface';
 
 class FakeChildProcess extends EventEmitter {
@@ -184,6 +187,8 @@ describe('CodexAppServerProtocol', () => {
     const pending = kind === 'start' ? protocol.createSession(options) : protocol.resumeSession('existing', options);
     const init = await nextWrittenMatching(child, 'initialize');
     child.emitLine({ id: init.id, result: {} });
+    const roots = await nextWrittenMatching(child, 'skills/extraRoots/set');
+    child.emitLine({ id: roots.id, result: {} });
     const request = await nextWrittenMatching(child, 'thread/' + kind);
     child.emitLine({ id: request.id, result: { thread: { id: 'existing' }, sandbox: { type: 'workspaceWrite', writableRoots: ['/parent'] } } });
     const session = await pending;
@@ -201,6 +206,10 @@ describe('CodexAppServerProtocol', () => {
     child.emitLine({ id: init.id, result: {} });
     const request = await nextWrittenMatching(child, 'thread/' + kind);
     child.emitLine({ id: request.id, result: { thread: { id: 'existing' }, sandbox: { type: 'readOnly' } } });
+    if (process.platform === 'win32') {
+      const requirements = await nextWrittenMatching(child, 'configRequirements/read');
+      child.emitLine({ id: requirements.id, result: { requirements: { allowedSandboxModes: ['read-only'] } } });
+    }
     await rejected;
     expect(child.killed).toBe(true);
     expect(child.writtenLines.some((line: any) => line.method === 'turn/start')).toBe(false);
@@ -225,7 +234,7 @@ describe('CodexAppServerProtocol', () => {
     // thread/start round trip
     const startReq = await nextWrittenMatching(child, 'thread/start');
     expect((startReq.params as { sandbox: string }).sandbox).toBe('workspace-write');
-    expect((startReq.params as { approvalPolicy: string }).approvalPolicy).toBe('never');
+    expect((startReq.params as { approvalPolicy: string }).approvalPolicy).toBe('on-request');
     child.emitLine({ id: startReq.id, result: { thread: { id: 'thread-abc' } } });
 
     const session = await sessionPromise;
@@ -272,7 +281,9 @@ describe('CodexAppServerProtocol', () => {
     protocol.cleanupSession(session);
   });
 
-  it('keeps raw Allow everything on unrestricted access without reviews', async () => {
+  // #1884: under 'never' Codex rejects rm -rf even with full access; on-request
+  // routes the request to Nimbalyst, which accepts it in this mode.
+  it('runs raw Allow everything with full access, on-request approvals and no reviewer', async () => {
     const protocol = new CodexAppServerProtocol();
     const sessionPromise = protocol.createSession({
       workspacePath: '/tmp/ws',
@@ -294,13 +305,26 @@ describe('CodexAppServerProtocol', () => {
     const startReq = await nextWrittenMatching(child, 'thread/start');
     expect(startReq.params).toMatchObject({
       sandbox: 'danger-full-access',
-      approvalPolicy: 'never',
+      approvalPolicy: 'on-request',
     });
     expect(startReq.params).not.toHaveProperty('approvalsReviewer');
     child.emitLine({ id: startReq.id, result: { thread: { id: 'thread-allow-everything' } } });
 
     const session = await sessionPromise;
     protocol.cleanupSession(session);
+  });
+
+  it('maps each project mode to a Codex profile, keeping never on the legacy SDK transport', () => {
+    const appServer = { userApprovals: true };
+    expect(resolveCodexPermissionProfile('ask', false, appServer)).toEqual({ sandboxMode: 'read-only', approvalPolicy: 'on-request' });
+    expect(resolveCodexPermissionProfile('allow-all', false, appServer)).toEqual({ sandboxMode: 'workspace-write', approvalPolicy: 'on-request' });
+    expect(resolveCodexPermissionProfile('bypass-all', false, appServer)).toEqual({ sandboxMode: 'danger-full-access', approvalPolicy: 'on-request' });
+    expect(resolveCodexPermissionProfile('bypass-all', true, appServer))
+      .toEqual({ sandboxMode: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' });
+
+    const sdk = { userApprovals: false };
+    expect(resolveCodexPermissionProfile('allow-all', false, sdk)).toEqual({ sandboxMode: 'workspace-write', approvalPolicy: 'never' });
+    expect(resolveCodexPermissionProfile('bypass-all', false, sdk)).toEqual({ sandboxMode: 'danger-full-access', approvalPolicy: 'never' });
   });
 
   it('routes cleanup through the owned process-tree terminator exactly once', async () => {
@@ -406,7 +430,14 @@ describe('CodexAppServerProtocol', () => {
       type: 'complete',
       contextFillTokens: 4555,
       contextWindow: 258400,
-      usage: { input_tokens: 19146, output_tokens: 5, total_tokens: 19151 },
+      // Codex counts cached input inside inputTokens; the event splits it out.
+      usage: {
+        input_tokens: 19146 - 9984,
+        cache_read_input_tokens: 9984,
+        cache_creation_input_tokens: 0,
+        output_tokens: 5,
+        total_tokens: 19151,
+      },
     });
 
     protocol.cleanupSession(session);
@@ -511,7 +542,7 @@ describe('CodexAppServerProtocol', () => {
 
     const rootsReq = await nextWrittenMatching(child, 'skills/extraRoots/set');
     expect(rootsReq.params).toEqual({
-      extraRoots: ['/tmp/ws/.agents/skills/.nimbalyst-generated'],
+      extraRoots: [path.join('/tmp/ws', '.agents', 'skills', '.nimbalyst-generated')],
     });
     child.emitLine({ id: rootsReq.id, result: {} });
 
@@ -828,7 +859,7 @@ describe('CodexAppServerProtocol', () => {
     expect(params.threadId).toBe('thread-resume-tools');
     expect(params.cwd).toBe('/tmp/ws');
     expect(params.sandbox).toBe('workspace-write');
-    expect(params.approvalPolicy).toBe('never');
+    expect(params.approvalPolicy).toBe('on-request');
     expect(params.developerInstructions).toBe('be helpful');
     expect(params.model).toBe('gpt-5.4');
     expect(params.config).toBeDefined();
@@ -1041,6 +1072,42 @@ describe('CodexAppServerProtocol', () => {
     protocol.cleanupSession(session);
   });
 
+  it('reads camelCase aggregatedOutput and exitCode from commandExecution items', async () => {
+    const protocol = new CodexAppServerProtocol();
+    const sessionPromise = protocol.createSession({ workspacePath: '/tmp/ws' });
+    const initReq = await nextWrittenMatching(child, 'initialize');
+    child.emitLine({ id: initReq.id, result: { codexHome: '/fake', platformFamily: 'unix', platformOs: 'macos', userAgent: 'fake/0' } });
+    const startReq = await nextWrittenMatching(child, 'thread/start');
+    child.emitLine({ id: startReq.id, result: { thread: { id: 't-cmd' } } });
+    const session = await sessionPromise;
+
+    const events: ProtocolEvent[] = [];
+    const collector = (async () => {
+      for await (const ev of protocol.sendMessage(session, { content: 'run pwd' })) {
+        events.push(ev);
+      }
+    })();
+
+    const turnReq = await nextWrittenMatching(child, 'turn/start');
+    child.emitLine({ id: turnReq.id, result: { turn: { id: 'turn-1', items: [], status: 'inProgress' } } });
+    // Field names as generated by `codex app-server generate-ts` (v2 ThreadItem).
+    child.emitLine({
+      method: 'item/completed',
+      params: {
+        threadId: 't-cmd',
+        turnId: 'turn-1',
+        item: { id: 'cmd-1', type: 'commandExecution', status: 'completed', command: 'pwd', aggregatedOutput: '/tmp/ws\n', exitCode: 0 },
+      },
+    });
+    child.emitLine({ method: 'turn/completed', params: { threadId: 't-cmd', turn: { id: 'turn-1', status: 'completed' } } });
+    await collector;
+
+    const toolCalls = events.filter((event) => event.type === 'tool_call');
+    expect(toolCalls.at(-1)?.toolCall?.result).toMatchObject({ success: true, output: '/tmp/ws\n', exit_code: 0 });
+
+    protocol.cleanupSession(session);
+  });
+
   it('does not leak null placeholders and treats item/completed as success when webSearch omits status', async () => {
     const protocol = new CodexAppServerProtocol();
     const sessionPromise = protocol.createSession({ workspacePath: '/tmp/ws' });
@@ -1222,29 +1289,52 @@ describe('CodexAppServerProtocol', () => {
     protocol.cleanupSession(session);
   });
 
-  it('routes file-change approval RPCs through the host binding', async () => {
-    const approveFileChange = vi.fn().mockResolvedValue({ decision: 'denied' });
-    const protocol = new CodexAppServerProtocol({ host: { approveFileChange } });
-    const sessionPromise = protocol.createSession({ workspacePath: '/tmp/ws' });
-    const initReq = await nextWrittenMatching(child, 'initialize');
-    child.emitLine({ id: initReq.id, result: { codexHome: '/fake', platformFamily: 'unix', platformOs: 'macos', userAgent: 'fake/0' } });
-    const startReq = await nextWrittenMatching(child, 'thread/start');
-    child.emitLine({ id: startReq.id, result: { thread: { id: 't-1' } } });
-    await sessionPromise;
+  // #1884. Payloads captured from the real app-server; replies must match its v2 schema.
+  describe('approval requests', () => {
+    const captured = approvalCaptures as unknown as Record<string, Array<{ kind: string; method?: string; params?: Record<string, unknown>; item?: Record<string, unknown> }>>;
+    const capturedRequest = (name: string) => captured[name].find((e) => e.kind === 'serverRequest')!;
 
-    // Server-to-client request: file change approval.
-    child.emitLine({
-      id: 999,
-      method: 'item/fileChange/requestApproval',
-      params: { threadId: 't-1', turnId: 'turn-1', itemId: 'call_abc', changes: [] },
+    async function startSession(host?: CodexAppServerHostBindings) {
+      const protocol = new CodexAppServerProtocol({ host });
+      const sessionPromise = protocol.createSession({ workspacePath: '/tmp/ws', raw: { nimbalystSessionId: 'nim-1' } });
+      const initReq = await nextWrittenMatching(child, 'initialize');
+      child.emitLine({ id: initReq.id, result: { codexHome: '/fake', platformFamily: 'unix', platformOs: 'macos', userAgent: 'fake/0' } });
+      const startReq = await nextWrittenMatching(child, 'thread/start');
+      child.emitLine({ id: startReq.id, result: { thread: { id: 't-1' } } });
+      await sessionPromise;
+    }
+
+    async function replyTo(id: number, method: string, params: unknown) {
+      child.emitLine({ id, method, params });
+      await new Promise((r) => setTimeout(r, 20));
+      return (child.writtenLines.find((l) => (l as { id?: unknown }).id === id) as { result?: unknown } | undefined)?.result;
+    }
+
+    it('declines with v2-valid replies when no host binding is set', async () => {
+      await startSession();
+      const command = capturedRequest('write-onrequest-rm');
+      expect(await replyTo(901, command.method!, command.params)).toEqual({ decision: 'decline' });
+      const fileChange = capturedRequest('readonly-edit');
+      expect(await replyTo(902, fileChange.method!, fileChange.params)).toEqual({ decision: 'decline' });
+      expect(await replyTo(903, 'item/permissions/requestApproval', { threadId: 't-1', turnId: 'turn-1', itemId: 'p', reason: null, permissions: { network: null, fileSystem: null } }))
+        .toEqual({ permissions: {}, scope: 'turn' });
+      expect(await replyTo(904, 'execCommandApproval', {})).toEqual({ decision: { denied: { rejection: expect.any(String) } } });
     });
 
-    // Wait for the response written back by the protocol.
-    await new Promise((r) => setTimeout(r, 20));
-    const response = child.writtenLines.find((l) => (l as { id?: unknown }).id === 999);
-    expect(response).toBeDefined();
-    expect((response as { result?: { decision?: string } }).result?.decision).toBe('denied');
-    expect(approveFileChange).toHaveBeenCalledTimes(1);
+    it('passes the session and the file-change item paths to the host binding', async () => {
+      const approveFileChange = vi.fn().mockResolvedValue({ decision: 'accept' });
+      await startSession({ approveFileChange });
+      const fileChange = capturedRequest('readonly-edit');
+      const changes = [{ path: '/tmp/ws/hello.txt', kind: { type: 'add' }, diff: 'hi\n' }];
+      child.emitLine({ method: 'item/started', params: { threadId: 't-1', turnId: 'turn-1', item: { type: 'fileChange', id: fileChange.params!.itemId, changes, status: 'inProgress' } } });
+
+      expect(await replyTo(905, fileChange.method!, fileChange.params)).toEqual({ decision: 'accept' });
+      expect(approveFileChange).toHaveBeenCalledWith(fileChange.params, {
+        nimbalystSessionId: 'nim-1',
+        workspacePath: '/tmp/ws',
+        fileChanges: changes,
+      });
+    });
   });
 
   // Codex occasionally announces an MCP tool call via item/started and never

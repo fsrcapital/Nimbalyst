@@ -1,3 +1,6 @@
+import { sessionListMetadata } from '../atoms/sessionListMetadata';
+import { sessionTreeRootId } from '../../components/AgenticCoding/sessionTreeModel';
+import { sessionArchiveSubtreeIds } from '../../components/AgenticCoding/sessionArchiveSelection';
 import {selectedMachineAtom, machineSessionSelectionsAtom} from '../atoms/remoteMachines';
 /**
  * Action atoms for SessionHistory.
@@ -19,11 +22,12 @@ import {selectedMachineAtom, machineSessionSelectionsAtom} from '../atoms/remote
  * longer change identity when component state changes either.
  */
 
-import { atom } from 'jotai';
+import { atom, type Getter, type Setter } from 'jotai';
 import { atomFamily } from '../debug/atomFamilyRegistry';
 import { resolveProviderFromModel } from '../../utils/modelUtils';
 import type { SessionLaunchSource } from '../../../shared/analytics/sessionLaunch';
 import { errorNotificationService } from '../../services/ErrorNotificationService';
+import { saveSessionArchived } from '../../utils/saveSessionArchived';
 import {
   store,
   addSessionFullAtom,
@@ -38,8 +42,10 @@ import {
   loadSessionChildrenAtom,
   setActiveSessionInWorkstreamAtom,
   markSessionReadAtom,
+  type SessionMeta,
 } from '../index';
 import { activeWorkspacePathAtom } from '../atoms/openProjects';
+import { openSessionInOwningProject } from './sessionNotificationNavigation';
 import { activeFileRepoPathAtom } from '../atoms/workspaceRepos';
 import { defaultAgentModelAtom, worktreesFeatureAvailableAtom, alphaFeatureEnabledAtom } from '../atoms/appSettings';
 import {
@@ -112,6 +118,29 @@ export interface CreateNewSessionOptions {
    * guessed at, because a wrong attribution is worse than a missing one here.
    */
   launchSource?: SessionLaunchSource;
+  /**
+   * Create the session inside the selected workstream when the selection is in
+   * one. Only the user's own "new session" commands set this; launches from
+   * trackers, PRs or canvases stay at top level.
+   */
+  intoSelectedWorkstream?: boolean;
+}
+
+/**
+ * The workstream container the current selection sits in, if the user can see
+ * it as a row. A legacy wrapper merged into its only session is invisible, so a
+ * new session must not land in it and make it reappear.
+ */
+export function selectedWorkstreamContainerId(get: Getter, workspacePath: string): string | null {
+  const selection = get(selectedWorkstreamAtom(workspacePath));
+  if (!selection) return null;
+  const registry = get(sessionRegistryAtom);
+  const rootId = sessionTreeRootId(selection.id, registry);
+  const root = registry.get(rootId);
+  if (!root || root.sessionType !== 'workstream' || root.isArchived) return null;
+  let children = 0;
+  for (const row of registry.values()) if (row.parentSessionId === rootId) children++;
+  return root.userWorkstream || children !== 1 ? rootId : null;
 }
 
 // ============================================================
@@ -120,6 +149,18 @@ export interface CreateNewSessionOptions {
 
 function getWorkspacePath(get: (a: any) => any): string | null {
   return get(activeWorkspacePathAtom);
+}
+
+/** The project a session belongs to, or null when it cannot be read. */
+async function owningWorkspacePath(sessionId: string): Promise<string | null> {
+  try {
+    const result = await window.electronAPI.invoke('sessions:get', sessionId) as
+      { success?: boolean; session?: { workspacePath?: string | null } | null } | null;
+    return result?.session?.workspacePath?.trim() || null;
+  } catch (error) {
+    console.error('[sessionHistoryActions] Failed to resolve the project of session', sessionId, error);
+    return null;
+  }
 }
 
 /**
@@ -138,65 +179,26 @@ export const openSessionInTabActionAtom = atom(null, async (get, set, sessionId:
     const result = await window.electronAPI.invoke('sessions:list', workspacePath, { includeArchived: false });
     if (!result.success) throw new Error('Failed to load session list');
 
-    const sessionListItem = result.sessions.find((s: any) => s.id === sessionId);
-
-    const registry = get(sessionRegistryAtom);
-    set(selectedMachineAtom(workspacePath), sessionListItem?.remoteHostDeviceId ?? "");
-    set(machineSessionSelectionsAtom(workspacePath), previous => ({...previous, [sessionListItem?.remoteHostDeviceId ?? ""]: sessionId}));
-    if (sessionListItem && !registry.has(sessionId)) {
-      set(addSessionFullAtom, {
-        id: sessionListItem.id,
-        remoteHostDeviceId: sessionListItem.remoteHostDeviceId,
-        title: sessionListItem.title || 'Untitled Session',
-        createdAt: sessionListItem.createdAt,
-        updatedAt: sessionListItem.updatedAt,
-        provider: sessionListItem.provider || 'claude-code',
-        model: sessionListItem.model,
-        sessionType: sessionListItem.sessionType || 'session',
-        messageCount: sessionListItem.messageCount || 0,
-        workspaceId: workspacePath,
-        isArchived: sessionListItem.isArchived || false,
-        isPinned: sessionListItem.isPinned || false,
-        worktreeId: sessionListItem.worktreeId || null,
-        parentSessionId: sessionListItem.parentSessionId || null,
-        childCount: sessionListItem.childCount || 0,
-        uncommittedCount: sessionListItem.uncommittedCount || 0,
-      });
-      if (sessionListItem.worktreeId) {
-        set(workstreamStateAtom(sessionId), {
-          type: 'worktree',
-          worktreeId: sessionListItem.worktreeId,
-        });
+    // Callers name only a session id (a session chip, a comment's agent link,
+    // a quick-open pick made before the rail switched). A session from another
+    // rail project opens in that project, never under the active one.
+    if (!result.sessions.some((row: { id: string }) => row.id === sessionId)) {
+      const owner = await owningWorkspacePath(sessionId);
+      if (owner && owner !== workspacePath) {
+        await openSessionInOwningProject({ sessionId, workspacePath: owner, sourceLabel: '' });
+        return;
       }
     }
 
-    if (sessionListItem?.parentSessionId) {
-      await set(loadSessionChildrenAtom, {
-        parentSessionId: sessionListItem.parentSessionId,
-        workspacePath,
-      });
-      set(setActiveSessionInWorkstreamAtom, {
-        workstreamId: sessionListItem.parentSessionId,
-        sessionId,
-      });
-      const parentState = get(workstreamStateAtom(sessionListItem.parentSessionId));
-      const parentType = parentState.type === 'worktree' ? 'worktree'
-        : parentState.type === 'workstream' ? 'workstream'
-        : 'session';
-      set(setSelectedWorkstreamAtom, {
-        workspacePath,
-        selection: { type: parentType, id: sessionListItem.parentSessionId },
-      });
-    } else {
-      const state = get(workstreamStateAtom(sessionId));
-      const type = state.type === 'worktree' ? 'worktree'
-        : state.type === 'workstream' ? 'workstream'
-        : 'session';
-      set(setSelectedWorkstreamAtom, {
-        workspacePath,
-        selection: { type, id: sessionId },
-      });
-    }
+    // `selectSessionActionAtom` selects under the active project. If the user
+    // switched projects while the lookups above ran, selecting now would put
+    // this project's session into the other one.
+    if (get(activeWorkspacePathAtom) !== workspacePath) return;
+
+    const registry = new Map(get(sessionRegistryAtom));
+    for (const row of result.sessions) registry.set(row.id, sessionListMetadata(row, workspacePath));
+    set(sessionRegistryAtom, registry);
+    await set(selectSessionActionAtom, sessionId);
   } catch (error) {
     console.error('[sessionHistoryActions] Failed to open session:', error);
     set(setSelectedWorkstreamAtom, {
@@ -211,38 +213,35 @@ export const openSessionInTabActionAtom = atom(null, async (get, set, sessionId:
 // ============================================================
 
 /**
- * Select a child session within a workstream or worktree.
+ * The tree root a selection opens at. A meta agent renders its own
+ * orchestration view rather than its tree's transcript tabs, so a session
+ * below a meta agent opens at the subtree directly beneath the nearest one
+ * (#1906). Meta agents may nest, so the nearest, not the outermost, decides.
  */
-export const selectChildSessionActionAtom = atom(
-  null,
-  async (get, set, payload: { childSessionId: string; parentId: string; parentType: 'workstream' | 'worktree' }) => {
-    const { childSessionId, parentId, parentType } = payload;
-    const workspacePath = getWorkspacePath(get);
-    if (!workspacePath) return;
+function selectionRootId(sessionId: string, registry: Map<string, SessionMeta>): string {
+  const rootId = sessionTreeRootId(sessionId, registry);
+  const visited = new Set<string>();
+  let current = sessionId;
+  while (current !== rootId && !visited.has(current)) {
+    visited.add(current);
+    const parentId = registry.get(current)?.parentSessionId;
+    if (!parentId) break;
+    if (registry.get(parentId)?.agentRole === 'meta-agent') return current;
+    current = parentId;
+  }
+  return rootId;
+}
 
-    if (parentType === 'worktree') {
-      set(setWorktreeActiveSessionAtom, { worktreeId: parentId, sessionId: childSessionId });
-      set(setActiveSessionInWorkstreamAtom, { workstreamId: parentId, sessionId: childSessionId });
-      set(setSelectedWorkstreamAtom, {
-        workspacePath,
-        selection: { type: 'session', id: childSessionId },
-      });
-    } else {
-      await set(loadSessionChildrenAtom, { parentSessionId: parentId, workspacePath });
-      set(setWorkstreamActiveChildAtom, { workstreamId: parentId, childId: childSessionId });
-      set(markSessionReadAtom, childSessionId);
-      set(setSelectedWorkstreamAtom, {
-        workspacePath,
-        selection: { type: parentType, id: parentId },
-      });
-    }
-  },
-);
+async function openUnderRoot(set: Setter, workspacePath: string, childSessionId: string, rootId: string) {
+  await set(loadSessionChildrenAtom, { parentSessionId: rootId, workspacePath });
+  set(setActiveSessionInWorkstreamAtom, { workstreamId: rootId, sessionId: childSessionId });
+  set(setSelectedWorkstreamAtom, {
+    workspacePath,
+    selection: { type: 'workstream', id: rootId },
+  });
+}
 
-/**
- * Select a root session (or redirect to its parent workstream for non-worktree children).
- */
-export const selectSessionActionAtom = atom(null, async (get, set, sessionId: string) => {
+async function openSession(get: Getter, set: Setter, sessionId: string) {
   const workspacePath = getWorkspacePath(get);
   if (!workspacePath) return;
 
@@ -252,36 +251,24 @@ export const selectSessionActionAtom = atom(null, async (get, set, sessionId: st
   set(selectedMachineAtom(workspacePath), host);
   set(machineSessionSelectionsAtom(workspacePath), previous => ({...previous, [host]: sessionId}));
 
-  if (sessionMeta?.parentSessionId) {
-    if (sessionMeta.worktreeId) {
-      const state = get(workstreamStateAtom(sessionId));
-      if (state.type !== 'worktree') {
-        set(workstreamStateAtom(sessionId), {
-          type: 'worktree',
-          worktreeId: sessionMeta.worktreeId,
-        });
-      }
-      set(setWorktreeActiveSessionAtom, {
-        worktreeId: sessionMeta.worktreeId,
-        sessionId,
-      });
-      set(setSelectedWorkstreamAtom, {
-        workspacePath,
-        selection: { type: 'worktree', id: sessionId },
-      });
-      return;
-    }
-
-    await set(selectChildSessionActionAtom, {
-      childSessionId: sessionId,
-      parentId: sessionMeta.parentSessionId,
-      parentType: 'workstream',
-    });
+  if (sessionMeta?.worktreeId) {
+    set(setWorktreeActiveSessionAtom, { worktreeId: sessionMeta.worktreeId, sessionId });
+    if (!(sessionMeta.childCount ?? 0)) set(workstreamStateAtom(sessionId), {type: 'worktree', worktreeId: sessionMeta.worktreeId});
+  }
+  const rootId = selectionRootId(sessionId, registry);
+  if (rootId !== sessionId) {
+    await openUnderRoot(set, workspacePath, sessionId, rootId);
     return;
+  }
+  if ((sessionMeta?.childCount ?? 0) > 0 && sessionMeta?.sessionType !== 'blitz') {
+    await set(loadSessionChildrenAtom, { parentSessionId: sessionId, workspacePath });
+    if (sessionMeta?.sessionType !== 'workstream') set(setActiveSessionInWorkstreamAtom, {workstreamId: sessionId, sessionId});
   }
 
   const state = get(workstreamStateAtom(sessionId));
-  const type = state.type === 'worktree' ? 'worktree'
+  // A workstream container is never a transcript, even with no sessions in it yet.
+  const type = sessionMeta?.sessionType === 'workstream' ? 'workstream'
+    : state.type === 'worktree' ? 'worktree'
     : state.type === 'workstream' ? 'workstream'
     : 'session';
 
@@ -297,7 +284,42 @@ export const selectSessionActionAtom = atom(null, async (get, set, sessionId: st
     workspacePath,
     selection: { type, id: sessionId },
   });
-});
+}
+
+/**
+ * Select a child session within a workstream or worktree.
+ */
+export const selectChildSessionActionAtom = atom(
+  null,
+  async (get, set, payload: { childSessionId: string; parentId: string; parentType: 'workstream' | 'worktree' }) => {
+    const { childSessionId, parentType } = payload;
+    const registry = get(sessionRegistryAtom);
+    const parentId = parentType === 'workstream' ? sessionTreeRootId(payload.parentId, registry) : payload.parentId;
+    // Under a meta agent the child opens at its own selection root, not the tree root.
+    if (parentType === 'workstream' && selectionRootId(childSessionId, registry) !== parentId) {
+      await openSession(get, set, childSessionId);
+      return;
+    }
+    const workspacePath = getWorkspacePath(get);
+    if (!workspacePath) return;
+
+    if (parentType === 'worktree') {
+      set(setWorktreeActiveSessionAtom, { worktreeId: parentId, sessionId: childSessionId });
+      set(setActiveSessionInWorkstreamAtom, { workstreamId: parentId, sessionId: childSessionId });
+      set(setSelectedWorkstreamAtom, {
+        workspacePath,
+        selection: { type: 'session', id: childSessionId },
+      });
+    } else {
+      await openUnderRoot(set, workspacePath, childSessionId, parentId);
+    }
+  },
+);
+
+/**
+ * Select a root session (or redirect to its parent workstream for non-worktree children).
+ */
+export const selectSessionActionAtom = atom(null, (get, set, sessionId: string) => openSession(get, set, sessionId));
 
 /**
  * Delete a session via IPC and clear selection if it was selected.
@@ -326,24 +348,33 @@ export const deleteSessionActionAtom = atom(null, async (get, set, sessionId: st
 
 /**
  * Archive a session via IPC and clear selection if it was selected.
+ * Shows an error when the archive is not saved. Returns the ids that were
+ * archived (the session and everything under it), or an empty list on failure.
  */
-export const archiveSessionActionAtom = atom(null, async (get, set, sessionId: string) => {
+export const archiveSessionActionAtom = atom(null, async (get, set, sessionId: string): Promise<string[]> => {
   const workspacePath = getWorkspacePath(get);
-  if (!workspacePath || typeof window === 'undefined' || !window.electronAPI) return;
+  if (!workspacePath || typeof window === 'undefined' || !window.electronAPI) return [];
 
-  try {
-    const result = await window.electronAPI.invoke('sessions:update-metadata', sessionId, { isArchived: true });
-    if (result.success) {
-      set(updateSessionStoreAtom, { sessionId, updates: { isArchived: true } });
-      const selected = get(selectedWorkstreamAtom(workspacePath));
-      if (selected?.id === sessionId) {
-        set(setSelectedWorkstreamAtom, { workspacePath, selection: null });
-      }
-    } else {
-      console.error('[sessionHistoryActions] Failed to archive session:', result.error);
-    }
-  } catch (err) {
-    console.error('[sessionHistoryActions] Error archiving session:', err);
+  if (!(await saveSessionArchived(sessionId, true))) return [];
+
+  const archivedIds = sessionArchiveSubtreeIds(get(sessionRegistryAtom), [sessionId]);
+  archivedIds.forEach(id => set(updateSessionStoreAtom, { sessionId: id, updates: { isArchived: true } }));
+  const selected = get(selectedWorkstreamAtom(workspacePath));
+  if (selected && archivedIds.includes(selected.id)) {
+    set(setSelectedWorkstreamAtom, { workspacePath, selection: null });
+  }
+  return archivedIds;
+});
+
+/**
+ * Clear the workstream selection when it points at a session that was just
+ * archived. The caller has already saved the archive; this only tidies the UI.
+ */
+export const deselectArchivedSessionActionAtom = atom(null, (get, set, sessionId: string) => {
+  const workspacePath = getWorkspacePath(get);
+  if (!workspacePath) return;
+  if (get(selectedWorkstreamAtom(workspacePath))?.id === sessionId) {
+    set(setSelectedWorkstreamAtom, { workspacePath, selection: null });
   }
 });
 
@@ -443,6 +474,8 @@ export const createNewSessionActionAtom = atom(
     try {
       const sessionId = options.sessionId ?? crypto.randomUUID();
       const provider = resolveProviderFromModel(model);
+      // A peer inside the workstream: a parent but no manager, like a moved session.
+      const parentSessionId = options.intoSelectedWorkstream ? selectedWorkstreamContainerId(get, workspacePath) : null;
       const result = await window.electronAPI.invoke('sessions:create', {
         session: {
           id: sessionId,
@@ -451,6 +484,7 @@ export const createNewSessionActionAtom = atom(
           title,
           mode: options.mode,
           metadata: options.metadata,
+          ...(parentSessionId ? { parentSessionId } : {}),
         },
         workspaceId: workspacePath,
         launchSource: options.launchSource,
@@ -472,7 +506,7 @@ export const createNewSessionActionAtom = atom(
           workspaceId: workspacePath,
           isArchived: false,
           isPinned: false,
-          parentSessionId: null,
+          parentSessionId,
           worktreeId: null,
           childCount: 0,
           uncommittedCount: 0,
@@ -488,7 +522,8 @@ export const createNewSessionActionAtom = atom(
         }
 
         if (options.selectSession !== false) {
-          set(setSelectedWorkstreamAtom, {
+          if (parentSessionId) await openUnderRoot(set, workspacePath, result.id, parentSessionId);
+          else set(setSelectedWorkstreamAtom, {
             workspacePath,
             selection: { type: 'session', id: result.id },
           });

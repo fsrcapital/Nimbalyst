@@ -46,10 +46,29 @@ describe('handleToolPermissionWithService', () => {
       expect(deps.requestToolPermission).toHaveBeenCalledWith(expect.objectContaining(hints));
     });
 
+    it('tells the permission service when the user must decide (#1740)', async () => {
+      const deps = createDeps();
+      await handleToolPermissionWithService(deps, createParams({ requiresUserDecision: true }));
+      expect(deps.requestToolPermission).toHaveBeenCalledWith(expect.objectContaining({ requiresUserDecision: 'escalated' }));
+    });
+
+    it('marks a PreToolUse hook ask so nothing remembered answers it (#1741)', async () => {
+      const deps = createDeps();
+      await handleToolPermissionWithService(deps, createParams({ options: { signal: new AbortController().signal, decisionReasonType: 'hook' } }));
+      expect(deps.requestToolPermission).toHaveBeenCalledWith(expect.objectContaining({ requiresUserDecision: 'hook-ask' }));
+    });
+
     it('allow decision includes updatedInput', async () => {
       const deps = createDeps();
       const result = await handleToolPermissionWithService(deps, createParams());
       assertZodCompliantAllow(result);
+    });
+
+    it('carries the Bash description to the durable message', async () => {
+      const deps = createDeps();
+      const input = { command: 'mkdir -p out && cp -R dist out/', description: 'Copy build output into out/' };
+      await handleToolPermissionWithService(deps, createParams({ input }));
+      expect(JSON.parse(deps.logAgentMessage.mock.calls[0][1]).input.description).toBe('Copy build output into out/');
     });
 
     it('deny decision includes message', async () => {
@@ -115,6 +134,13 @@ describe('handleToolPermissionFallback', () => {
       assertZodCompliantAllow(result);
     });
 
+    it('a PreToolUse hook ask prompts even when the pattern is approved this session (#1741)', async () => {
+      const deps = createDeps();
+      deps.permissions.sessionApprovedPatterns.add(generateToolPattern('Bash', { command: 'npm test' }));
+      void handleToolPermissionFallback(deps, createParams({ options: { signal: new AbortController().signal, decisionReasonType: 'hook' } }));
+      await vi.waitFor(() => expect(deps.permissions.pendingToolPermissions.size).toBe(1));
+    });
+
     it('WebFetch wildcard allow includes updatedInput', async () => {
       const deps = createDeps();
       deps.permissions.sessionApprovedPatterns.add('WebFetch');
@@ -137,6 +163,20 @@ describe('handleToolPermissionFallback', () => {
 
       const result = await resultPromise;
       assertZodCompliantAllow(result);
+    });
+
+    it('carries the Bash description to the durable message', async () => {
+      const deps = createDeps();
+      const input = { command: 'mkdir -p out && cp -R dist out/', description: 'Copy build output into out/' };
+      const resultPromise = handleToolPermissionFallback(deps, createParams({ input }));
+
+      await vi.waitFor(() => {
+        expect(deps.permissions.pendingToolPermissions.size).toBe(1);
+      });
+      expect(JSON.parse(deps.logAgentMessage.mock.calls[0][1]).input.description).toBe('Copy build output into out/');
+      const [, pending] = [...deps.permissions.pendingToolPermissions.entries()][0];
+      pending.resolve({ decision: 'deny', scope: 'once' });
+      await resultPromise;
     });
 
     it('user deny response includes message', async () => {

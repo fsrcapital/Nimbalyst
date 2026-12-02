@@ -1,4 +1,5 @@
 import { sessionInbox } from '../sessionInboxService';
+import { signalSessionWebhook } from '../../sessionWebhookSignals';
 import { safeHandle } from '../../../utils/ipcRegistry';
 import { logger } from '../../../utils/logger';
 import { getTerminalSessionManager } from '../../TerminalSessionManager';
@@ -13,6 +14,7 @@ import {
 } from '@nimbalyst/runtime/ai/server/types';
 import { agentCapabilitiesForProviderType } from '@nimbalyst/runtime/ai/server/agentCapabilities';
 import { safeSend } from '../aiServiceUtils';
+import { cancelTurnSetup } from '../turnSetupStages';
 import type { AIServiceContext } from './AIServiceContext';
 
 /**
@@ -38,6 +40,12 @@ export function registerTurnControlHandlers(ctx: AIServiceContext): void {
     if (!session) {
       console.warn(`[AIService] Cancel failed - session not found: ${sessionId}`);
       return { success: false, error: 'Session not found' };
+    }
+
+    // A turn still in setup has no provider stream to abort yet. Without this
+    // it went on to call the provider after the user had cancelled.
+    if (cancelTurnSetup(sessionId)) {
+      logger.main.info(`[AIService] cancelRequest: stopping session ${sessionId} before its provider starts`);
     }
 
     if (session.provider === 'claude-code-cli') {
@@ -97,6 +105,7 @@ export function registerTurnControlHandlers(ctx: AIServiceContext): void {
         logger.main.error('[AIService] cancelRequest: sweepExecutingForSession failed:', sweepErr);
       }
 
+      signalSessionWebhook(sessionId, 'cancelled');
       provider.abort();
       // console.log(`[AIService] Cancelled request for session ${sessionId}`);
       ctx.analytics.sendEvent('cancel_ai_request', {provider: providerType})
@@ -113,8 +122,9 @@ export function registerTurnControlHandlers(ctx: AIServiceContext): void {
     return { success: true };
   });
 
+  // Only the renderer's send-now invokes this (NIM-7642).
   safeHandle('ai:interruptCurrentTurn', (_event, sessionId: string) =>
-    ctx.interruptCurrentTurn(sessionId)
+    ctx.interruptCurrentTurn(sessionId, { userSendNow: true })
   );
 
   // #1252: compact via the provider's real RPC. The renderer used to send

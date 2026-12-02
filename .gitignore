@@ -20,6 +20,9 @@ out/
 out2/
 release/
 packages/electron/release/
+# Local unpacked and installer build variants
+/packages/electron/electron-dist-*/
+/packages/electron/release-*/
 # Not a build output: the Android release source set holds the inert
 # screenshot-mode stubs, and assembleRelease fails without them.
 !packages/android/app/src/release/
@@ -191,6 +194,8 @@ plans/
 
 # MCP config (may contain personal API tokens)
 .mcp.json
+# Plugin server declarations ship with the plugin and hold no tokens.
+!plugins/*/.mcp.json
 
 # Database recovery dumps (one-off triage artifacts, never publish)
 recovered-data/
@@ -218,7 +223,7 @@ packages/ios/screenshots/
 packages/android/screenshots/
 
 # Auto-generated platform artifacts
-packages/android/app/schemas/
+# (packages/android/app/schemas/ is committed: Room migration tests read it)
 packages/marketplace/.wrangler/
 
 # Scratch/working directories at repo root (not source)

@@ -42,6 +42,15 @@ export interface SessionRefMeta {
 export const sessionRefMapAtom = atom<Map<string, SessionRefMeta>>(new Map());
 
 /**
+ * Sorted, comma-joined known session ids. A string, so subscribers (every
+ * transcript markdown block) are notified only when the set of ids changes,
+ * not when a title or phase in the map does.
+ */
+export const sessionRefIdsKeyAtom = atom((get) =>
+  Array.from(get(sessionRefMapAtom).keys()).sort().join(','),
+);
+
+/**
  * A single session's live meta by id, or null when unknown (not yet loaded /
  * different workspace). Reactive: only re-renders when that id changes.
  */
@@ -51,8 +60,9 @@ export const sessionRefByIdAtom = atomFamily((id: string) =>
 
 /**
  * Ask the host to open a session by id. The Electron renderer listens for this
- * event in `App.tsx` (`handleOpenAiSession`). `workspacePath` is only needed to
- * seed a draft input, so opening an existing session works without it.
+ * event in `App.tsx` (`handleOpenAiSession`). The chip does not know which
+ * project owns the session; the host looks it up and switches to that project
+ * when it is not the active one (`openSessionInTabActionAtom`).
  */
 export function openSessionReference(sessionId: string): void {
   if (typeof window === 'undefined') return;

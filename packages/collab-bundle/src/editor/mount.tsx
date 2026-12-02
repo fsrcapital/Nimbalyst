@@ -2,16 +2,22 @@ import React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
   $getRoot,
+  $setSelection,
   CONTROLLED_TEXT_INSERTION_COMMAND,
   FORMAT_TEXT_COMMAND,
   type LexicalEditor,
 } from 'lexical';
 
 import type { EditorConfig } from '@nimbalyst/runtime/editor/EditorConfig';
+import { $convertFromEnhancedMarkdownString, getEditorTransformers } from '@nimbalyst/runtime/editor/markdown';
 import '@nimbalyst/runtime/editor/extensions/registerBuiltinExtensions';
 import '@nimbalyst/runtime/editor/index.css';
 import { registerBrowserReferenceNodes } from './referenceNodes';
 import { registerBrowserTrackerReferenceInsertion } from './trackerReferenceInsertion';
+import { BrowserPlacedViewInsertionContext, registerBrowserPlacedViewInsertion, type BrowserPlacedViewInsertionValue } from './placedViewInsertion';
+import { BrowserPageLinkContext, registerBrowserPageLinkInsertion } from './pageLinkInsertion';
+import { acquireConsoleReferenceScope } from '@nimbalyst/runtime/plugins/TrackerLinkPlugin/trackerReferenceHref';
+import { TrackerReferenceSourceProvider } from '@nimbalyst/runtime/plugins/TrackerLinkPlugin/trackerReferenceSource';
 import { CollabLexicalProvider } from '@nimbalyst/runtime/sync/CollabLexicalProvider';
 import type { DocumentSyncProvider } from '@nimbalyst/runtime/sync/DocumentSync';
 
@@ -21,11 +27,10 @@ import {
 } from './BrowserEditorSurface';
 import './browserChrome.css';
 import { applyBrowserEditorChrome } from './browserChrome';
-import { deriveCollabEditorCommentsState } from './commenting';
 import { resolveCollabEditorUser } from './presence';
 import { createCollabDocumentSession } from './session';
 import { acquireCollabAssetImageResolver } from './collabAssetImages';
-import { BrowserDocumentEmbedContext, registerBrowserDocumentEmbeds } from './documentEmbeds';
+import { BrowserDocumentEmbedContext, BrowserFileEmbedContext, registerBrowserDocumentEmbeds } from './documentEmbeds';
 import {
   TrackerReferenceInlineAppearanceContext,
   TrackerReferenceResolverProvider,
@@ -48,6 +53,8 @@ export function decisionMembersFromComments(members: ReturnType<NonNullable<Coll
 registerBrowserReferenceNodes();
 registerBrowserDocumentEmbeds();
 registerBrowserTrackerReferenceInsertion();
+registerBrowserPlacedViewInsertion();
+registerBrowserPageLinkInsertion();
 
 class BundleEditorErrorBoundary extends React.Component<{
   children: React.ReactNode;
@@ -89,6 +96,7 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
   let readyReported = false;
 
   const hostCanComment = (): boolean => options.comments?.canComment?.() ?? true;
+  const hostCanEditBody = (): boolean => options.comments?.canEditBody?.() ?? true;
 
   /**
    * Serves the document's `collab-asset://` images. Only a team room has an
@@ -103,6 +111,19 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
         getTeamJwt: options.source.auth.getTeamJwt,
       })
     : null;
+  const hostImages = options.resolveImageSrc;
+  const resolveImageSrc = assetImages && hostImages
+    ? async (src: string) => (await assetImages.resolve(src)) ?? hostImages(src)
+    : assetImages?.resolve ?? hostImages;
+  // A reference inserted here is written as this project's console link and
+  // resolved in this project (Decision 23); in-memory documents have no project.
+  const releaseReferenceScope = options.source.kind === 'team-room'
+    ? acquireConsoleReferenceScope({ orgId: options.source.room.orgId, projectId: options.source.room.projectId })
+    : null;
+  // Placed views from the slash menu link under the same project; read once, like the source above.
+  const placedViewInsertion: BrowserPlacedViewInsertionValue | null = options.source.kind === 'team-room' && options.placedViewTypes
+    ? { scope: { orgId: options.source.room.orgId, projectId: options.source.room.projectId }, types: options.placedViewTypes }
+    : null;
 
   // Declared before the session because DocumentSyncProvider can report a
   // status from inside its own constructor, before the provider below exists.
@@ -114,6 +135,7 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
     readOnly: options.readOnly,
     lifecycleElement: options.element,
     hostCanComment,
+    hostCanEditBody,
     onStateChange: options.onStateChange,
     onPresenceChange: (presence) => options.onPresenceChange?.(presence),
     onWriteRejected: options.onWriteRejected,
@@ -139,6 +161,7 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
 
   let renderedReadOnly = session.getState().readOnly;
   let renderedCanComment = session.canComment();
+  let renderedCanEditBody = session.canEditBody();
   /**
    * Re-render when what the editor is *allowed* to do has drifted from what is
    * on screen.
@@ -153,8 +176,11 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
    * the same way, and a change that cancels out renders nothing.
    */
   function syncEditorSurface(): void {
+    // Composer configuration is initial state; update the already mounted editor too.
+    lexicalEditor?.setEditable(!session.getState().readOnly);
     if (session.getState().readOnly === renderedReadOnly
-      && session.canComment() === renderedCanComment) return;
+      && session.canComment() === renderedCanComment
+      && session.canEditBody() === renderedCanEditBody) return;
     renderEditor();
   }
 
@@ -172,10 +198,23 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
   const handle: CollabEditorHandle = {
     getDocument: () => sharedDocument,
     getMarkdown: () => getMarkdown(),
+    replaceMarkdown(markdown) {
+      if (destroyed || !lexicalEditor) throw new Error('The document is not open');
+      if (session.getState().readOnly) throw new Error('This document is read-only');
+      lexicalEditor.update(() => {
+        // Clearing a selected node without moving selection first makes
+        // Lexical throw "selection has been lost".
+        $setSelection(null);
+        $getRoot().clear();
+        $convertFromEnhancedMarkdownString(markdown, getEditorTransformers());
+      }, { discrete: true });
+    },
+    getBasisSequence: () => session.networkProvider?.getLastSeq() ?? 0,
     getState: () => session.getState(),
     hasPendingWrites: () => session.networkProvider?.hasPendingWrites() ?? false,
     getPresence: () => presenceSurface.getPresence(),
     setPresenceActive: (active) => { presenceSurface.setActive(active); },
+    setUser: (user) => { presenceSurface.setDisplayName(resolveCollabEditorUser(user).displayName); },
     flush: (flushOptions) => session.flush(flushOptions),
     setReadOnly(nextReadOnly) {
       if (destroyed) return;
@@ -183,6 +222,7 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
     },
     refreshCommentAccess() {
       if (destroyed) return;
+      session.refreshHostAccess();
       syncEditorSurface();
     },
     markClean: () => session.markClean(),
@@ -199,7 +239,9 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      options.onLexicalEditor?.(null);
       assetImages?.release();
+      releaseReferenceScope?.();
       session.destroy({
         beforeTransportTeardown: () => {
           root?.unmount();
@@ -228,13 +270,16 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
     const state = session.getState();
     renderedReadOnly = state.readOnly;
     renderedCanComment = session.canComment();
+    renderedCanEditBody = session.canEditBody();
     const config: EditorConfig = {
       isRichText: true,
       editable: !state.readOnly,
       isCodeHighlighted: true,
       hasLinkAttributes: true,
       markdownOnly: true,
-      resolveImageSrc: assetImages?.resolve,
+      resolveImageSrc,
+      onUploadAsset: options.onUploadAsset,
+      onSaveRequest: options.onSaveRequest,
       collaboration: {
         providerFactory,
         shouldBootstrap: false,
@@ -247,25 +292,28 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
         // desktop uses the rotating per-binding editorDoc, which this bridge keeps converged.
         getYDoc: () => sharedDocument,
         isHydrated: () => session.hasConnectedOnce(),
-        getCapabilities: () => deriveCollabEditorCommentsState({
-          connection: session.getState().connection,
-          serverAccess: session.getState().serverAccess,
-          hasConnectedOnce: session.hasConnectedOnce(),
-          hostCanComment: hostCanComment(),
-        }).capabilities,
+        // Includes `editBody`: false for a commenter, from the room's verdict
+        // or the host's answer, which makes the runtime editor comment-only.
+        getCapabilities: () => session.commentCapabilities(),
       } : undefined,
-      decisions: {
+      // With no room (the local wiki browser view, the public wiki) there is no
+      // one to collect answers from or vote with, so a decision runs as on a
+      // local file: answering seals straight into the markdown.
+      decisions: session.networkProvider ? {
         renderArtifact: options.renderDecisionArtifact,
         getYDoc: () => sharedDocument,
         currentUser: options.comments?.currentUser ?? { id: resolvedUser.memberId, name: resolvedUser.displayName },
         getMembers: () => decisionMembersFromComments(options.comments?.getMembers() ?? []),
-        isHydrated: () => !session.networkProvider || session.hasConnectedOnce(),
-        canVote: () => !session.getState().readOnly && (session.networkProvider ? session.canComment() : hostCanComment()),
-        ...(session.networkProvider ? {
-          requestDecision: (command) => session.networkProvider!.requestDecision(command),
-          getDecisionState: session.networkProvider.getDecisionState,
-          onDecisionState: session.networkProvider.onDecisionState,
-        } : {}),
+        isHydrated: () => session.hasConnectedOnce(),
+        canVote: () => !session.getState().readOnly && session.canComment(),
+        requestDecision: (command) => session.networkProvider!.requestDecision(command),
+        getDecisionState: session.networkProvider.getDecisionState,
+        onDecisionState: session.networkProvider.onDecisionState,
+      } : {
+        renderArtifact: options.renderDecisionArtifact,
+        getYDoc: () => null,
+        currentUser: options.comments?.currentUser ?? { id: resolvedUser.memberId, name: resolvedUser.displayName },
+        canVote: () => !session.getState().readOnly && hostCanComment(),
       },
       onDirtyChange: (dirty) => {
         if (dirty) session.markDirty();
@@ -275,6 +323,8 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
       },
       onEditorReady: (editor) => {
         lexicalEditor = editor as LexicalEditor;
+        lexicalEditor.setEditable(!session.getState().readOnly);
+        options.onLexicalEditor?.(lexicalEditor);
         applyBrowserEditorChrome(options.element);
         if (!readyReported) {
           readyReported = true;
@@ -286,14 +336,23 @@ export function mountCollabEditor(options: CollabEditorMountOptions): CollabEdit
     root.render(
       <BundleEditorErrorBoundary onError={(error) => options.onError?.(error)}>
         <BrowserDocumentEmbedContext.Provider value={options.renderDecisionArtifact}>
+        <BrowserFileEmbedContext.Provider value={options.renderFileEmbed}>
           <TrackerReferenceResolverProvider resolver={options.trackerReferences}>
             <TrackerReferenceInlineAppearanceContext.Provider value={options.trackerReferenceAppearance ?? 'chip'}>
-              <BrowserEditorSurface
-                config={config}
-                subscribeToPresence={subscribeToPresence}
-              />
+              <TrackerReferenceSourceProvider value={options.trackerReferenceSource ?? null}>
+                <BrowserPlacedViewInsertionContext.Provider value={placedViewInsertion}>
+                  <BrowserPageLinkContext.Provider value={options.pageLinks ?? null}>
+                    <BrowserEditorSurface
+                      config={config}
+                      subscribeToPresence={subscribeToPresence}
+                      findInPage={options.findInPage}
+                    />
+                  </BrowserPageLinkContext.Provider>
+                </BrowserPlacedViewInsertionContext.Provider>
+              </TrackerReferenceSourceProvider>
             </TrackerReferenceInlineAppearanceContext.Provider>
           </TrackerReferenceResolverProvider>
+        </BrowserFileEmbedContext.Provider>
         </BrowserDocumentEmbedContext.Provider>
       </BundleEditorErrorBoundary>,
     );

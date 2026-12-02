@@ -8,8 +8,31 @@
  */
 
 import type { TranscriptWriter } from './TranscriptWriter';
-import type { ITranscriptEventStore, TranscriptEvent } from './types';
+import type { ITranscriptEventStore, ToolCallPayload, TranscriptEvent } from './types';
 import type { CanonicalEventDescriptor } from './parsers/IRawMessageParser';
+import type { RawMessage } from './TranscriptTransformer';
+import { reconcileClaudeCommitProposal, reconcileCodexCommitProposal } from './reconcileCodexCommitProposal';
+
+const PROMPT_ACTORS = new Set(['human', 'agent', 'system']);
+
+/**
+ * Copy who sent a prompt from its raw row onto the user_message descriptors it
+ * produced. Done here rather than in each parser so every provider carries it:
+ * the transcript uses it to tell a human turn from an agent send or the answer
+ * auto-resume, which must not close open questions.
+ */
+export function stampPromptSource(desc: CanonicalEventDescriptor, msg: Pick<RawMessage, 'metadata'>): CanonicalEventDescriptor {
+  if (desc.type !== 'user_message' || !msg.metadata) return desc;
+  const actor = (msg.metadata.promptProvenance as { actor?: unknown } | undefined)?.actor;
+  if (typeof actor === 'string' && PROMPT_ACTORS.has(actor)) {
+    desc.promptActor = actor as 'human' | 'agent' | 'system';
+  }
+  const origin = msg.metadata.promptOrigin;
+  if (typeof origin === 'string' && origin) desc.promptOrigin = origin;
+  return desc;
+}
+import { parseCodexToolLookupId } from '../toolLookupIds';
+import { stripMcpPrefix } from '../interactivePromptTools';
 
 function isActiveToolCallEvent(event: TranscriptEvent): boolean {
   const payload = event.payload as Record<string, unknown>;
@@ -54,6 +77,8 @@ export async function processDescriptor(
         mode: desc.mode,
         attachments: desc.attachments,
         createdAt: desc.createdAt,
+        promptActor: desc.promptActor,
+        promptOrigin: desc.promptOrigin,
       });
     }
 
@@ -62,6 +87,7 @@ export async function processDescriptor(
         mode: desc.mode,
         createdAt: desc.createdAt,
         thinking: desc.thinking,
+        progressUpdate: desc.progressUpdate,
         thinkingSignature: desc.thinkingSignature,
         model: desc.model,
       });
@@ -88,6 +114,12 @@ export async function processDescriptor(
     }
 
     case 'tool_call_started': {
+      const reconciled = await reconcileCodexCommitProposal(store, sessionId, desc)
+        ?? await reconcileClaudeCommitProposal(store, sessionId, desc);
+      if (reconciled && desc.providerToolCallId) {
+        toolEventIds.set(desc.providerToolCallId, reconciled.id);
+        return reconciled;
+      }
       if (desc.providerToolCallId) {
         const isSynthetic = isSyntheticCodexLookupId(desc.providerToolCallId);
         // In-memory dedup: same provider id, same toolName, and still-active
@@ -114,6 +146,24 @@ export async function processDescriptor(
           // earlier batch.
           const existing = await store.findByProviderToolCallId(desc.providerToolCallId, sessionId);
           if (existing && (isDuplicateToolStart(existing, desc.toolName) || isSynthetic)) {
+            toolEventIds.set(desc.providerToolCallId, existing.id);
+            return null;
+          }
+        }
+
+        // Mobile's durable prompt row and the provider observation can mint
+        // different synthetic IDs for one call. Correlate only active questions
+        // by raw ID, then retain the second ID so later batches (including
+        // repeated completion notifications) update the original widget.
+        const rawId = parseCodexToolLookupId(desc.providerToolCallId)?.itemId;
+        const toolName = stripMcpPrefix(desc.toolName);
+        if (rawId && ['AskUserQuestion', 'PromptForUserInput', 'RequestUserInput'].includes(toolName)) {
+          const existing = await store.findActiveToolCallByRawProviderId(rawId, sessionId);
+          const payload = existing?.payload as unknown as ToolCallPayload | undefined;
+          if (existing && payload && stripMcpPrefix(payload.toolName) === toolName) {
+            await store.mergeEventPayload(existing.id, {
+              providerToolCallAliases: [...new Set([...(payload.providerToolCallAliases ?? []), desc.providerToolCallId])],
+            });
             toolEventIds.set(desc.providerToolCallId, existing.id);
             return null;
           }

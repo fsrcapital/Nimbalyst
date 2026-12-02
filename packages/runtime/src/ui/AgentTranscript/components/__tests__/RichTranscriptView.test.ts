@@ -4,8 +4,10 @@ import type { TranscriptViewMessage } from '../../../../ai/server/transcript/Tra
 import {
   extractCodexFileChanges,
   extractEditsFromToolMessage,
+  isAtFalseTranscriptTop,
   isInteractiveWidgetTool,
   isTranscriptAtBottom,
+  nextTranscriptFollowState,
   parseUnifiedDiffToReplacements,
   shouldAutoScrollTranscript,
   stripMcpPrefix,
@@ -473,28 +475,37 @@ describe('transcript auto-scroll thresholds', () => {
     expect(isTranscriptAtBottom(50)).toBe(false);
   });
 
-  it('does not auto-scroll when the user already scrolled away past the bottom threshold', () => {
-    expect(shouldAutoScrollTranscript(false, 80)).toBe(false);
+  it('enters follow mode at the end and leaves it only when the reader scrolls up', () => {
+    expect(nextTranscriptFollowState(false, 0, true, false)).toBe(true);
+    expect(nextTranscriptFollowState(false, 30, false, false)).toBe(true);
+    expect(nextTranscriptFollowState(false, 80, false, false)).toBe(false);
+    // Dragging up a line (scrollbar, selection, touch) is the reader leaving,
+    // even inside the band, so the next streamed token must not pin them back.
+    expect(nextTranscriptFollowState(true, 20, true, true)).toBe(false);
+    // The list moving itself while rows measure is not: the end must not be lost.
+    expect(nextTranscriptFollowState(true, 600, true, false)).toBe(true);
   });
 
-  it('still auto-scrolls when the transcript was sticky before the new content arrived', () => {
-    expect(shouldAutoScrollTranscript(true, 200)).toBe(true);
-  });
-
-  it('suppresses auto-scroll while a transcript selection is active, even when sticky at the bottom', () => {
+  it('auto-scrolls only while following, and never during a transcript selection', () => {
     // The user is dragging a highlight in the transcript; a jump to the bottom
-    // would collapse it. Selection wins over the sticky-bottom pull.
-    expect(shouldAutoScrollTranscript(true, 0, true)).toBe(false);
+    // would collapse it. Selection wins over following.
+    expect(shouldAutoScrollTranscript(true, true)).toBe(false);
+    expect(shouldAutoScrollTranscript(true, false)).toBe(true);
+    expect(shouldAutoScrollTranscript(false, false)).toBe(false);
+  });
+});
+
+describe('false transcript top on iOS', () => {
+  it('detects a bounce at the native top while a deferred jump holds row 0 above it', () => {
+    // virtua reports the pending iOS jump as a negative first-row offset.
+    expect(isAtFalseTranscriptTop(0, -1200)).toBe(true);
+    // Rubber-band overscroll reports a negative scroll offset.
+    expect(isAtFalseTranscriptTop(-40, -1200)).toBe(true);
   });
 
-  it('suppresses auto-scroll from pointer-down before the browser has expanded the selection', () => {
-    // A browser Selection begins collapsed, so waiting for it to become active
-    // leaves one streaming-update race that can collapse the drag.
-    expect(shouldAutoScrollTranscript(true, 0, false, true)).toBe(false);
-  });
-
-  it('resumes auto-scroll once the selection is released', () => {
-    expect(shouldAutoScrollTranscript(true, 0, false)).toBe(true);
+  it('ignores the real top and scrolls that have not reached the native top', () => {
+    expect(isAtFalseTranscriptTop(0, 0)).toBe(false);
+    expect(isAtFalseTranscriptTop(300, -1200)).toBe(false);
   });
 });
 

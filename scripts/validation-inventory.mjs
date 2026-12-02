@@ -1,3 +1,5 @@
+import { packageManager } from './package-manager.mjs';
+
 // Shared by the reporter, pre-push reuse policy, and CI runner. An invocation
 // with extra filters, projects, shards, or retries is never a full-suite result.
 export const fullSuiteArgs = ['--run', '--reporter=dot', '--reporter=./scripts/vitest-run-log-reporter.mjs', '--silent=passed-only'];
@@ -6,14 +8,22 @@ export const isFullSuiteInvocation = (argv) => argv.join(' ') === fullSuiteInvoc
 
 export const scriptTests = [
   "scripts/__tests__/prepush-test-gate.test.mjs",
+  "scripts/__tests__/build-wiki-plugin.test.mjs",
+  "scripts/__tests__/npm-publish-status.test.mjs",
+  "scripts/__tests__/wiki-mirror-status.test.mjs",
   "scripts/__tests__/install-git-hooks.test.mjs",
-  "scripts/__tests__/ensure-sandbox-dependencies.test.mjs",
   "scripts/__tests__/check-analytics-allowlist.test.mjs",
   "scripts/__tests__/check-collab-client-boundaries.test.mjs",
   "scripts/__tests__/check-identity-scopes.test.mjs",
   "scripts/__tests__/check-json-accessor-indexes.test.mjs",
   "scripts/__tests__/check-main-bundle-graph.test.mjs",
+  "scripts/__tests__/check-native-dialogs.test.mjs",
+  "scripts/__tests__/check-session-archive-writes.test.mjs",
   "scripts/__tests__/check-push-authors.test.mjs",
+  "scripts/__tests__/check-push-destination.test.mjs",
+  "scripts/__tests__/check-commit-safety.test.mjs",
+  "scripts/__tests__/check-push-range.test.mjs",
+  "scripts/__tests__/land-pr.test.mjs",
   "scripts/__tests__/check-renderer-sync-sockets.test.mjs",
   "scripts/__tests__/check-sync-floating-promises.test.mjs",
   "scripts/__tests__/check-runtime-host-boundary.test.mjs",
@@ -25,16 +35,21 @@ export const scriptTests = [
   "scripts/__tests__/run-workspace-script.test.mjs",
   "scripts/__tests__/vitest-tree-fingerprint.test.mjs",
   "packages/electron/scripts/__tests__/dev-user2.test.mjs",
+  "packages/electron/scripts/__tests__/renderer-supervisor.test.mjs",
   "scripts/__tests__/vitest-run-log-reporter.test.mjs",
   "scripts/__tests__/check-ui-invariants.test.mjs",
   "scripts/__tests__/validation-inventory.test.mjs"
 ];
 
-const workspaceDeps = [['npm', 'run', 'build:workspace-deps']];
-const bundleBuild = [['npm', 'run', 'build', '--workspace=@nimbalyst/collab-bundle']];
+const workspaceDeps = [[packageManager, 'run', 'build:workspace-deps']];
+// The production bundle build plus its size budgets. Not part of the
+// collab-bundle typecheck, which would otherwise set the whole typecheck's wall
+// clock (~15s of ~22s, 2026-10-18). Vitest needs its dist: docsUiStoreBinding
+// imports the built docs-ui entry.
+const bundleBuild = [[packageManager, '--filter', '@nimbalyst/collab-bundle', 'run', 'check:bundle']];
 const preparedTypecheck = [
-  ['npm', 'run', 'build', '--prefix', 'packages/extensions/nimbalyst-memory/engine'],
-  ['npm', 'run', 'typecheck'],
+  [packageManager, '--dir', 'packages/extensions/nimbalyst-memory/engine', 'run', 'build'],
+  [packageManager, 'run', 'typecheck'],
 ];
 export const tasks = {
   // Runtime declarations and the memory engine are prerequisites of discovered
@@ -43,15 +58,16 @@ export const tasks = {
   'bundle-build': bundleBuild,
   typecheck: [
     ...workspaceDeps,
-    ['npm', 'run', 'build', '--workspace=@nimbalyst/runtime', '--', '--logLevel', 'warn'],
+    [packageManager, '--filter', '@nimbalyst/runtime', 'run', 'build', '--logLevel', 'warn'],
+    ...bundleBuild,
     ...preparedTypecheck,
   ],
   'typecheck-ready': preparedTypecheck,
-  scripts: [['node', '--test', '--test-reporter=dot', ...scriptTests], ['node', 'scripts/check-ui-invariants.mjs']],
-  sandbox: [['npm', 'run', 'test:cloudflare-sandbox']],
+  scripts: [['node', '--test', '--test-reporter=dot', ...scriptTests], ['node', 'scripts/check-ui-invariants.mjs'], ['node', 'scripts/check-native-dialogs.mjs'], ['node', 'scripts/check-session-archive-writes.mjs']],
+  sandbox: [[packageManager, 'run', 'test:cloudflare-sandbox']],
   'unit-build': [...workspaceDeps, ...bundleBuild],
-  unit: [['npm', 'run', 'test:prepush']],
-  transcript: [['npm', 'run', 'ios:build:transcript']],
+  unit: [[packageManager, 'run', 'test:prepush']],
+  transcript: [[packageManager, 'run', 'ios:build:transcript']],
 };
 
 // Deliberately small allowlist. Markdown under packages, .claude, or general

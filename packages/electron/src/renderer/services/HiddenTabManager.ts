@@ -32,12 +32,15 @@ import type { DocumentModelEditorHandle } from './document-model/types';
 import { fileDeletedAtomFamily } from '../store/atoms/fileWatch';
 import { assertFileSaveSucceeded } from '../utils/fileSaveResult';
 import { createProjectFileSystemHost } from './projectFileSystemHost';
+import { isCollabUri } from '@nimbalyst/collab-protocol';
 
 const LOG_PREFIX = '[HiddenTabManager]';
 const TTL_MS = 30_000; // 30 seconds after last release before cleanup
 const MAX_HIDDEN_EDITORS = 5;
 const POLL_INTERVAL_MS = 100;
 const POLL_TIMEOUT_MS = 10_000;
+/** How long a shared-page editor gets to bind to its document after registering its API. */
+const BINDING_SETTLE_MS = 1_000;
 
 interface HiddenEditorInstance {
   filePath: string;
@@ -52,6 +55,8 @@ interface HiddenEditorInstance {
   /** Cleanup for the file-deleted atom subscription */
   fileDeletedUnsub: (() => void) | null;
   editorAPIOwnerToken: EditorAPIOwnerToken;
+  /** A shared page's replica, released with the editor. */
+  releaseCollab?: () => void;
 }
 
 class HiddenTabManager {
@@ -66,6 +71,7 @@ class HiddenTabManager {
     if (this.hiddenContainer) return;
 
     this.hiddenContainer = document.createElement('div');
+    // BrowserSurface keys on this id to keep its native page off screen.
     this.hiddenContainer.id = 'hidden-editors';
     this.hiddenContainer.style.position = 'absolute';
     this.hiddenContainer.style.left = '-9999px';
@@ -110,16 +116,27 @@ class HiddenTabManager {
       return;
     }
 
+    // A shared page (collab:// URI) has no file extension and no file on disk;
+    // its editor binds to the page's shared document instead (NIM-7397).
+    if (isCollabUri(filePath)) {
+      if (this.editors.size >= MAX_HIDDEN_EDITORS) this.evictOldest();
+      await this.mountCollabEditor(filePath, workspacePath);
+      return;
+    }
+
     // No extension owns this file extension -- it's handled by a built-in editor
     // (e.g. Lexical for .md, Monaco for .ts). The bridge calls ensureEditor for any
     // tool invocation that has a resolved filePath, including filesystem-only tools
     // whose active tab happens to be a built-in-editor file. Returning here lets the
     // tool run with editorAPI === undefined; the bridge tolerates that and the tool's
     // own handler decides whether it needs an editor API. See issue #217.
+    // An extensionless path (a folder, or a virtual:// tab no visible editor
+    // owns) can never be mounted either; browser tools given an explicit
+    // sessionId receive the workspace folder as filePath (#1885).
     const fileName = filePath.split('/').pop() || filePath;
     const firstDotIndex = fileName.indexOf('.');
     const fileExtension = firstDotIndex >= 0 ? fileName.slice(firstDotIndex) : '';
-    if (fileExtension && !getExtensionLoader().findEditorForExtension(fileExtension)) {
+    if (!fileExtension || !getExtensionLoader().findEditorForExtension(fileExtension)) {
       return;
     }
 
@@ -283,6 +300,56 @@ class HiddenTabManager {
   }
 
   /**
+   * Mount the editor of a shared page, bound to its shared document. Resolves
+   * once its API is registered and its binding has registered a content flush,
+   * or a settle window passes for editors that bind without one.
+   */
+  private async mountCollabEditor(uri: string, workspacePath: string): Promise<void> {
+    if (!this.hiddenContainer) this.initialize();
+    const editorAPIOwnerToken = createEditorAPIOwnerToken(`hidden:${uri}`);
+    // Loaded on first use: it brings in the shared-document and editor-registry graph.
+    const { prepareHiddenCollabEditor } = await import('./hiddenCollabEditor');
+    const prepared = await prepareHiddenCollabEditor(uri, workspacePath, editorAPIOwnerToken);
+    const container = document.createElement('div');
+    container.style.width = '100%';
+    container.style.height = '100%';
+    // Visible while it initializes, as for a file: canvas editors need it.
+    this.hiddenContainer!.style.left = '0px';
+    this.hiddenContainer!.style.top = '0px';
+    this.hiddenContainer!.style.zIndex = '-9999';
+    this.hiddenContainer!.appendChild(container);
+    const root = createRoot(container);
+    root.render(React.createElement(prepared.component, { host: prepared.host }));
+    this.editors.set(uri, {
+      filePath: uri,
+      container,
+      root,
+      host: prepared.host,
+      refCount: 1,
+      ttlTimer: null,
+      extensionId: prepared.extensionId,
+      documentModelHandle: null,
+      fileDeletedUnsub: null,
+      editorAPIOwnerToken,
+      releaseCollab: prepared.release,
+    });
+    try {
+      await this.waitForEditorAPI(uri);
+      const deadline = Date.now() + BINDING_SETTLE_MS;
+      while (!prepared.isBound() && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } catch (error) {
+      this.unmountEditor(uri);
+      throw error;
+    } finally {
+      this.hiddenContainer!.style.left = '-9999px';
+      this.hiddenContainer!.style.top = '-9999px';
+      this.hiddenContainer!.style.zIndex = '';
+    }
+  }
+
+  /**
    * Unmount a hidden editor and clean up.
    */
   private unmountEditor(filePath: string): void {
@@ -309,6 +376,7 @@ class HiddenTabManager {
     }
 
     instance.root.unmount();
+    instance.releaseCollab?.();
 
     if (instance.container.parentNode) {
       instance.container.parentNode.removeChild(instance.container);
@@ -464,6 +532,7 @@ class HiddenTabManager {
       get theme() { return getCurrentTheme(); },
       isActive: false,
       workspaceId: workspacePath,
+      workspacePath,
 
       async loadContent(): Promise<string> {
         const result = await electronAPI.readFileContent(filePath);
@@ -579,6 +648,7 @@ class HiddenTabManager {
        * the offscreen path made `fs` impossible; it was simply never wired.
        */
       fs: createProjectFileSystemHost({
+        workspacePath,
         // Nothing on screen to refresh: this host exists to render once.
         onAfterWrite: async () => {},
       }),

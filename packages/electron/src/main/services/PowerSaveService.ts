@@ -21,6 +21,10 @@ let syncConnected = false;
 let webAppMode: PreventSleepMode = 'off';
 let webAppEnabled = false;
 let batteryListenersRegistered = false;
+let disconnectGraceTimer: NodeJS.Timeout | null = null;
+
+/** How long a sync disconnect may last before the blocker is released. */
+const DISCONNECT_GRACE_MS = 5 * 60_000;
 
 /**
  * Set the sleep prevention mode and update blocker state accordingly.
@@ -66,6 +70,7 @@ export function getSleepPreventionMode(): PreventSleepMode {
  * Shutdown: stop all blockers and remove listeners.
  */
 export function shutdownSleepPrevention(): void {
+  cancelDisconnectGrace();
   stopBlocker();
   syncMode = 'off';
   syncConnected = false;
@@ -87,9 +92,9 @@ export function stopPreventingSleep(): void {
 
 // -- Internal --
 
-function shouldBeBlocking(): boolean {
+function shouldBeBlocking(connected = syncConnected): boolean {
   return shouldPreventSleep({
-    syncConnected,
+    syncConnected: connected,
     syncMode,
     webAppEnabled,
     webAppMode,
@@ -111,14 +116,36 @@ export function shouldPreventSleep(state: {
     || sourceBlocks(state.webAppEnabled, state.webAppMode);
 }
 
-function reconcile(): void {
-  const shouldBlock = shouldBeBlocking();
-  const isBlocking = isPreventingSleep();
+function cancelDisconnectGrace(): void {
+  if (!disconnectGraceTimer) return;
+  clearTimeout(disconnectGraceTimer);
+  disconnectGraceTimer = null;
+}
 
-  if (shouldBlock && !isBlocking) {
-    startBlocker();
-  } else if (!shouldBlock && isBlocking) {
+function reconcile(): void {
+  if (shouldBeBlocking()) {
+    cancelDisconnectGrace();
+    if (!isPreventingSleep()) startBlocker();
+    return;
+  }
+
+  if (!shouldBeBlocking(true)) {
+    cancelDisconnectGrace();
     stopBlocker();
+    return;
+  }
+
+  // Sync is down but the mode still wants the hold. Release only if it stays
+  // down: with the display off and the idle timer expired, macOS sleeps the
+  // moment the assertion is gone, and a blocker restarted seconds later on
+  // reconnect cannot wake it. The 1006 socket drops seen in main.log reconnect
+  // within a few seconds.
+  if (isPreventingSleep() && !disconnectGraceTimer) {
+    disconnectGraceTimer = setTimeout(() => {
+      disconnectGraceTimer = null;
+      if (!shouldBeBlocking()) stopBlocker();
+    }, DISCONNECT_GRACE_MS);
+    disconnectGraceTimer.unref?.();
   }
 }
 

@@ -1,9 +1,9 @@
 #!/bin/bash
-# Dev loop script that watches for restart requests and relaunches npm run dev
+# Dev loop script that watches for restart requests and relaunches pnpm run dev
 # Usage: ./scripts/dev-loop.sh
 #
-# This script runs npm run dev in a loop. When the app exits, it checks for
-# a .restart-requested file. If present, it restarts npm run dev.
+# This script runs pnpm run dev in a loop. When the app exits, it checks for
+# a .restart-requested file. If present, it restarts pnpm run dev.
 # If not present, it exits (user manually closed the app).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,20 +31,40 @@ echo ""
 # recompiled ~2,600 modules (~30s) before a window could paint. With the server
 # kept here, a restart only rebuilds main/preload and relaunches Electron.
 RENDERER_PORT="${VITE_PORT:-5273}"
-node ./scripts/renderer-dev-server.mjs &
-RENDERER_PID=$!
-trap 'kill $RENDERER_PID 2>/dev/null' EXIT
-until curl -s -o /dev/null "http://localhost:$RENDERER_PORT/"; do
-  if ! kill -0 $RENDERER_PID 2>/dev/null; then
-    echo "Renderer dev server failed to start"
-    exit 1
+RENDERER_PID=""
+RENDERER_READY=$(mktemp "${TMPDIR:-/tmp}/nimbalyst-renderer-ready.XXXXXX") || exit 1
+cleanup_renderer() {
+  if [ -n "$RENDERER_PID" ]; then
+    kill "$RENDERER_PID" 2>/dev/null
+    wait "$RENDERER_PID" 2>/dev/null
   fi
-  sleep 0.5
-done
+  rm -f "$RENDERER_READY"
+}
+trap cleanup_renderer EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+wait_for_renderer() {
+  local deadline=$((SECONDS + 180))
+  until [ -s "$RENDERER_READY" ]; do
+    if ! kill -0 "$RENDERER_PID" 2>/dev/null || [ "$SECONDS" -ge "$deadline" ]; then
+      echo "Renderer supervisor stopped or Vite did not become ready within 180 seconds"
+      exit 1
+    fi
+    sleep 0.5
+  done
+}
+
+# Supervision continues while dev.sh blocks on Electron, so crashes and hangs
+# recover without an app restart. Only this supervisor owns the Vite child.
+node ./scripts/renderer-supervisor.mjs "$RENDERER_READY" &
+RENDERER_PID=$!
 export NIMBALYST_EXTERNAL_RENDERER=1
 export ELECTRON_RENDERER_URL="http://localhost:$RENDERER_PORT"
 
 while true; do
+  wait_for_renderer
+
   # Run the dev server (use dev.sh directly so env vars like NIMBALYST_USER_DATA_DIR propagate)
   ./scripts/dev.sh
   EXIT_CODE=$?

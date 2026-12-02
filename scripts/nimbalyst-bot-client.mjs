@@ -13,9 +13,10 @@ export class NimbalystBotClient {
     this.token = token;
   }
 
-  async request(route, body) {
+  async request(route, body, query) {
     if (!/^\/[a-zA-Z0-9/_%.-]+$/.test(route) || route.includes('..')) throw new Error('Invalid bot API route.');
-    const response = await fetch(`${this.gatewayUrl}/bot/v1${route}`, {
+    const queryString = query ? `?${new URLSearchParams(query)}` : '';
+    const response = await fetch(`${this.gatewayUrl}/bot/v1${route}${queryString}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { Authorization: `Bearer ${this.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -37,6 +38,9 @@ export class NimbalystBotClient {
   sessions(workspacePath) { return this.request('/sessions/list', { workspacePath }); }
   follow(workspacePath, sessionId, prompt, requestId) { return this.request(`/sessions/${encodeURIComponent(sessionId)}/prompts`, { workspacePath, prompt, requestId }); }
   poll(workspacePath, sessionId, revision) { return this.request(`/sessions/${encodeURIComponent(sessionId)}/events`, { workspacePath, revision }); }
+  result(workspacePath, sessionId) { return this.request(`/sessions/${encodeURIComponent(sessionId)}/result`, undefined, { workspacePath }); }
+  webhookStatus(workspacePath, sessionId) { return this.request(`/sessions/${encodeURIComponent(sessionId)}/webhook`, undefined, { workspacePath }); }
+  testWebhook(workspacePath, sessionId) { return this.request(`/sessions/${encodeURIComponent(sessionId)}/webhook-test`, { workspacePath }); }
   answer(workspacePath, sessionId, promptId, answers) { return this.request('/prompts/respond', { workspacePath, sessionId, promptId, promptType: 'ask_user_question_request', response: { answers } }); }
   cancel(workspacePath, sessionId) { return this.request(`/sessions/${encodeURIComponent(sessionId)}/cancel`, { workspacePath }); }
 }

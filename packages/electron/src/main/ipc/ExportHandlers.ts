@@ -1,9 +1,10 @@
-import { dialog, BrowserWindow, clipboard } from 'electron';
+import { dialog, BrowserWindow } from 'electron';
+import { writeClipboardText } from '../utils/systemClipboard';
 import { safeHandle } from '../utils/ipcRegistry';
 import { writeFile } from 'fs/promises';
 import { logger } from '../utils/logger';
 import { AnalyticsService } from '../services/analytics/AnalyticsService';
-import { AISessionsRepository } from '@nimbalyst/runtime';
+import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import type { SessionData } from '@nimbalyst/runtime/ai/server/types';
 import { exportSessionToHtml, getExportFilename } from '../services/SessionHtmlExporter';
 import { loadViewMessages } from '../utils/transcriptHelpers';
@@ -117,15 +118,12 @@ export function registerExportHandlers() {
           generateTaggedPDF,
           margins: margins
             ? {
-                marginType: 'custom',
                 top: margins.top ?? 0.4,
                 bottom: margins.bottom ?? 0.4,
                 left: margins.left ?? 0.4,
                 right: margins.right ?? 0.4,
               }
-            : {
-                marginType: 'default',
-              },
+            : undefined,
         });
 
         // Write the PDF to file
@@ -348,7 +346,7 @@ export function registerExportHandlers() {
           lines.push('');
         }
 
-        clipboard.writeText(lines.join('\n'));
+        await writeClipboardText(lines.join('\n'));
 
         // Track successful session export to clipboard
         AnalyticsService.getInstance().sendEvent('session_exported', {

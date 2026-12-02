@@ -109,6 +109,27 @@ final class IndexReplicationTests: XCTestCase {
 
     // MARK: - Revisions and tombstones
 
+    func testCanonicalTreeDetachSurvivesOlderPageReplay() throws {
+        let db = try DatabaseManager()
+        let store = IndexReplicationStore()
+        var attached = try sessionPayload("child")
+        attached["parentSessionId"] = "manager"
+        attached["createdBySessionId"] = "manager"
+        let oldPage = try validated(response(entries: [change(entity: "session", id: "child", revision: 1,
+                                                               session: attached)], cursor: 1))
+        try apply(oldPage, store: store, database: db)
+        var detached = attached
+        detached["parentSessionId"] = NSNull()
+        detached["createdBySessionId"] = NSNull()
+        try apply(validated(response(entries: [change(entity: "session", id: "child", revision: 2,
+                                                     session: detached)], cursor: 2)), store: store, database: db)
+        XCTAssertNil(try db.session(byId: "child")?.parentSessionId)
+        XCTAssertNil(try db.session(byId: "child")?.createdBySessionId)
+        try apply(oldPage, store: store, database: db)
+        XCTAssertNil(try db.session(byId: "child")?.parentSessionId, "An old page must not reattach a detached subtree")
+        XCTAssertNil(try db.session(byId: "child")?.createdBySessionId)
+    }
+
     func testFractionalFileTimestampDoesNotBlockSessionSearchOrBootstrapCompletion() throws {
         let db = try DatabaseManager()
         let store = IndexReplicationStore()
@@ -378,6 +399,41 @@ final class IndexReplicationTests: XCTestCase {
         let lenient = IndexEntryDecryptor.decrypt(session: entry, crypto: crypto)
         XCTAssertNotNil(lenient)
         XCTAssertNil(lenient?.titleDecrypted)
+    }
+
+    /// A desktop on SQLite sent hasBeenNamed as 0/1 and every phone-created
+    /// session vanished. Display fields degrade; only a behavioral field or a
+    /// blob that is not an object still skips the row.
+    func testMalformedDisplayFieldInClientMetadataKeepsTheSession() throws {
+        func payload(_ id: String, meta: String) throws -> [String: Any] {
+            var payload = try sessionPayload(id)
+            let sealed = try crypto.encrypt(plaintext: meta)
+            payload["encryptedClientMetadata"] = sealed.encrypted
+            payload["clientMetadataIv"] = sealed.iv
+            return payload
+        }
+        let db = try DatabaseManager()
+        let store = IndexReplicationStore()
+        let page = try validated(try response(mode: "bootstrap", entries: [
+            change(entity: "session", id: "numeric", revision: 1,
+                   session: try payload("numeric", meta: #"{"hasBeenNamed":0,"hasPendingPrompt":1,"tags":["a"]}"#)),
+            change(entity: "session", id: "badPhase", revision: 2,
+                   session: try payload("badPhase", meta: #"{"phase":7,"tags":["b"]}"#)),
+            change(entity: "session", id: "badSyncFlag", revision: 3,
+                   session: try payload("badSyncFlag", meta: #"{"transcriptSyncDisabled":"yes"}"#)),
+            change(entity: "session", id: "notObject", revision: 4,
+                   session: try payload("notObject", meta: "[]")),
+        ], cursor: 4), mode: .bootstrap)
+        try apply(page, store: store, database: db, runId: "client-meta")
+        let numeric = try XCTUnwrap(db.session(byId: "numeric"))
+        XCTAssertEqual(numeric.tagsJson, #"["a"]"#)
+        XCTAssertTrue(numeric.hasQueuedPrompts, "1 reads as true")
+        let badPhase = try XCTUnwrap(db.session(byId: "badPhase"))
+        XCTAssertNil(badPhase.phase)
+        XCTAssertEqual(badPhase.tagsJson, #"["b"]"#, "Readable fields beside the bad one still apply")
+        XCTAssertNil(try db.session(byId: "badSyncFlag"))
+        XCTAssertNil(try db.session(byId: "notObject"))
+        XCTAssertEqual(try db.writer.read { try store.skippedRowCount($0) }, 2)
     }
 
     func testUnreadableProjectAndFileKeepOrderingAndLastReadableCache() throws {

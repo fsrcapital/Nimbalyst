@@ -886,8 +886,7 @@ export class AgentWorkflowService {
     sourceId: string,
     descriptors: AgentWorkflowDescriptor[],
   ): void {
-    const commandsRoot = path.join(pluginRoot, 'commands');
-    if (!fs.existsSync(commandsRoot)) {
+    if (!fs.existsSync(pluginRoot)) {
       return;
     }
 
@@ -903,6 +902,11 @@ export class AgentWorkflowService {
         const fullPath = path.join(currentPath, entry.name);
 
         if (isDirectoryEntry(entry, fullPath)) {
+          // node_modules READMEs are not commands; exporting them to Codex
+          // wrote many skill folders into the workspace.
+          if (entry.name === '.claude-plugin' || entry.name === 'skills' || entry.name === 'node_modules') {
+            continue;
+          }
           recurse(fullPath);
           continue;
         }
@@ -911,7 +915,10 @@ export class AgentWorkflowService {
           continue;
         }
 
-        const relativePath = path.relative(commandsRoot, fullPath);
+        const commandsRoot = path.join(pluginRoot, 'commands');
+        const relativePath = fullPath.startsWith(`${commandsRoot}${path.sep}`)
+          ? path.relative(commandsRoot, fullPath)
+          : path.relative(pluginRoot, fullPath);
         const command = parseCommandFile(fullPath, 'plugin', relativePath);
         if (!command || !validateCommand(command)) {
           continue;
@@ -925,7 +932,7 @@ export class AgentWorkflowService {
       }
     };
 
-    recurse(commandsRoot);
+    recurse(pluginRoot);
   }
 
   private scanCommandDirectory(

@@ -7,6 +7,9 @@
 
 import { hasCustomEditor } from '../extensions/RegisteredFileTypes';
 
+// The built-in Media Viewer streams MP4 from its asset URL.
+export const isStreamedVideo = (filePath: string): boolean => filePath.toLowerCase().endsWith('.mp4');
+
 // File extensions to exclude from search and scanning
 // Note: Extensions with custom editors (like .pdf) are allowed even if in this list
 export const EXCLUDED_EXTENSIONS = new Set([
@@ -83,6 +86,18 @@ export function isAttachmentStagingPath(fullPath: string): boolean {
 
 export function shouldExcludePath(fullPath: string): boolean {
   return isAttachmentStagingPath(fullPath) || pathContainsExcludedDir(fullPath);
+}
+
+/**
+ * Folders whose markdown is never projected into the tracker (frontmatter or
+ * inline `#type[...]`). `temptests/` holds throwaway test files; projecting
+ * them put fixtures into team trackers. Deliberately separate from
+ * EXCLUDED_DIRS, which also hides folders from the Files tree and search.
+ */
+const TRACKER_PROJECTION_EXCLUDED_DIRS = new Set(['temptests']);
+
+export function isExcludedFromTrackerProjection(relativePath: string): boolean {
+  return relativePath.split(/[/\\]/).some(part => TRACKER_PROJECTION_EXCLUDED_DIRS.has(part));
 }
 
 /**

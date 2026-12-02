@@ -1,6 +1,6 @@
 import { reservePromptAnswer } from './PromptAnswerReservation';
-import { warnIfUnpublished } from '@nimbalyst/runtime/sync/pushOutcome';
 import { sessionInbox } from './sessionInboxService';
+import { signalSessionWebhook } from '../sessionWebhookSignals';
 import { codexQuestionTurns } from './codexQuestionTurns';
 import { resolveProviderApiKey } from './resolveProviderApiKey';
 import { SAVED_CREDENTIAL, withoutProviderConfigCredentials } from '../../../shared/providerCredentials';
@@ -58,6 +58,7 @@ import {
 import { getAIProviderOverridesWithWorktreeFallback } from '../../utils/aiSettingsMerge';
 import { DocumentContextService } from '@nimbalyst/runtime';
 import { getSyncProvider } from '../SyncManager';
+import { publishContextUsage } from './publishContextUsage';
 import { normalizeCodexProviderConfig, stripTransientProviderFields } from '@nimbalyst/runtime/ai/server/utils/modelConfigUtils';
 import { resolveProjectPath } from '../../utils/workspaceDetection';
 import { inferWorktreePathFromFilePath, inferWorktreePathFromCommand } from './worktreeInference';
@@ -82,6 +83,8 @@ import { registerModelHandlers } from './ipc/registerModelHandlers';
 import { registerProjectSettingsHandlers } from './ipc/registerProjectSettingsHandlers';
 import { registerExtensionChatHandlers } from './ipc/registerExtensionChatHandlers';
 import { SessionProcessingGuard, tryClaimAndDispatchNextQueuedPrompt } from './queuedPromptDispatcher';
+import { onSubtreeArchive } from '../sessionHierarchy';
+import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import {
   QueueDriveService,
   type DriveOutcome,
@@ -89,11 +92,16 @@ import {
 } from './QueueDriveService';
 import { createWorkspaceWindowResolver } from './resolveWorkspaceWindow';
 import { runQueueDriveAttempt } from './queueDriveAttempt';
+import { wakeParentAfterChildSettle } from './wakeParentAfterChildSettle';
 import { clearStuckRunningState } from './clearStuckRunningState';
 import { publishQueuedPromptsToSync } from './queuedPromptSyncPublisher';
 import { onWorkspaceWindowAvailable } from '../../window/workspaceWindowAvailability';
 import { dispatchQueuedPromptToClaudeCli } from './claudeCliQueueDispatch';
 import { publishQueuedPromptClaim } from './queuedPromptClaimEvents';
+import { canDispatchIntoDrain, isLeadTurnPending } from './drainFollowUp';
+import { hasLiveInteractivePrompt } from '../../mcp/tools/interactivePromptLiveness';
+import { isCommitProposalInFlight } from '@nimbalyst/runtime/ai/server/commitProposalInFlight';
+import { deferInterruptDuringCommit, deferUserSendNowDuringCommit } from './commitInterruptDeferral';
 import { ensureClaudeCliSession } from './claudeCliLauncherSingleton';
 import { isModelEnabled } from './modelEnablementFilter';
 import {
@@ -137,6 +145,8 @@ export interface InterruptCurrentTurnResult {
   method?: 'interrupt' | 'abort' | 'terminal-ctrl-c';
   /** True when the session was forced idle because no completion event could arrive. */
   forcedIdle?: boolean;
+  /** #1682: held until the in-flight commit proposal call settles, then replayed. */
+  deferred?: 'commit-in-flight';
 }
 
 export class AIService {
@@ -249,6 +259,14 @@ export class AIService {
       return (this.getSettingsStore().get('customClaudeCodePath', '') as string) || '';
     });
 
+    // Read fresh each query so the Agent Features toggle applies on the next turn.
+    ClaudeCodeProvider.setPromptSuggestionsEnabledLoader(
+      () => this.getSettingsStore().get('promptSuggestionsEnabled', true) !== false,
+    );
+    ClaudeCodeProvider.setClaudeInChromeEnabledLoader(
+      () => this.getSettingsStore().get('claudeInChromeEnabled', false) === true,
+    );
+
     // API keys must be explicitly set by the user in settings.
     // NEVER auto-import keys from process.env. A user's .env file with
     // ANTHROPIC_API_KEY was silently picked up, persisted into settings,
@@ -287,6 +305,13 @@ export class AIService {
       attachments,
       documentContext: queuedDocumentContext,
     });
+    // A Claude Code turn that has answered but is draining a background task
+    // takes this prompt on its live query now (drainFollowUp.ts). Covers
+    // send_prompt, mentions and extension sessions, which queue through here.
+    const liveWorkspacePath = getSessionStateManager().getSessionState(sessionId)?.workspacePath;
+    if (liveWorkspacePath && canDispatchIntoDrain(sessionId)) {
+      this.requestQueueDrive(sessionId, liveWorkspacePath, 'drain-follow-up');
+    }
     return { id: created.id, prompt: created.prompt, createdAt: created.createdAt };
   }
 
@@ -369,6 +394,7 @@ export class AIService {
     try {
       const stateManager = getSessionStateManager();
       if (!shouldForceIdleOnCancel(stateManager.getSessionState(sessionId))) return;
+      signalSessionWebhook(sessionId, 'cancelled');
       await stateManager.interruptSession(sessionId);
     } catch (error) {
       logger.main.error(`[AIService] Failed to clear session state on cancel for ${sessionId}:`, error);
@@ -379,6 +405,7 @@ export class AIService {
     if (!this.queueDriveService) {
       this.queueDriveService = new QueueDriveService({
         attempt: (input) => this.attemptQueueDrive(input),
+        onSubtreeArchive,
         onWindowAvailable: (workspacePath, listener) =>
           onWorkspaceWindowAvailable((availablePath) => {
             if (availablePath === workspacePath) listener();
@@ -410,6 +437,10 @@ export class AIService {
   /** Ask the driver to drain a session's queue. Fire-and-forget. */
   public requestQueueDrive(sessionId: string, workspacePath: string, reason: DriveReason): void {
     this.getQueueDrive().requestDrive(sessionId, workspacePath, reason);
+  }
+
+  public requestDeferredReportDrive(sessionId: string, workspacePath: string) {
+    return this.getQueueDrive().requestDeferredReportDrive(sessionId, workspacePath);
   }
 
   /**
@@ -453,6 +484,7 @@ export class AIService {
     workspacePath: string;
     reason: DriveReason;
   }): Promise<DriveOutcome> {
+    const signal = reason === 'held-report' ? this.getQueueDrive().reportSignal(sessionId) : undefined;
     const { getQueuedPromptsStore } = await import('../RepositoryManager');
     let queueStore: ReturnType<typeof getQueuedPromptsStore>;
     try {
@@ -469,6 +501,11 @@ export class AIService {
           const liveState = getSessionStateManager().getSessionState(id);
           return !!liveState && (liveState.status === 'running' || liveState.isStreaming);
         },
+        canDispatchIntoDrain,
+        isAwaitingUserInput: (id) =>
+          getSessionStateManager().getSessionState(id)?.status === 'waiting_for_input'
+          || hasLiveInteractivePrompt(id),
+        isCommitProposalInFlight,
         resolveWindow: (path, allowAutoOpen) =>
           this.queueWindowResolver.resolve(path, { allowAutoOpen }),
         failAllPending: async (id, errorMessage) => {
@@ -477,7 +514,7 @@ export class AIService {
           return failed;
         },
         dispatch: ({ sessionId: id, workspacePath: path, window, reason: driveReason }) =>
-          this.tryDispatchNextQueuedPrompt(id, path, window, `queue-drive:${driveReason}`),
+          this.tryDispatchNextQueuedPrompt(id, path, window, `queue-drive:${driveReason}`, signal),
         logWarn: (message) => logger.main.warn(message),
       },
       { sessionId, workspacePath, reason },
@@ -504,13 +541,35 @@ export class AIService {
    * sweepExecutingForSession (delivery-aware -- already delivered prompts are
    * marked completed, not rolled back, so a follow-up queue drive doesn't
    * re-send the same input -- NIM-615).
+   *
+   * `userSendNow` marks the user's own send-now, which closes a commit
+   * proposal still waiting on them instead of waiting for it (NIM-7642).
+   * Meta-agent interrupts leave it unset.
    */
-  public async interruptCurrentTurn(sessionId: string): Promise<InterruptCurrentTurnResult> {
+  public async interruptCurrentTurn(
+    sessionId: string,
+    options: { userSendNow?: boolean } = {},
+  ): Promise<InterruptCurrentTurnResult> {
     if (!sessionId) {
       throw new Error('Session ID is required to interrupt');
     }
 
     const { AISessionsRepository } = await import('@nimbalyst/runtime/storage/repositories/AISessionsRepository');
+    // #1682: an interrupt mid-commit makes the SDK report a rejection while the
+    // commit lands. Hold it and replay the send-now once the call settles.
+    const deferDuringCommit = options.userSendNow ? deferUserSendNowDuringCommit : deferInterruptDuringCommit;
+    if (await deferDuringCommit(sessionId, {
+      hasPendingPrompts: async (id) => (await (await import('../RepositoryManager')).getQueuedPromptsStore().listPending(id)).length > 0,
+      interrupt: (id) => this.interruptCurrentTurn(id),
+      drive: async (id) => {
+        const row = await AISessionsRepository.get(id);
+        const path = row?.worktreePath || row?.workspacePath;
+        if (path) await this.driveQueuedPrompts(id, path, 'send-now');
+      },
+      logWarn: (message) => logger.main.warn(message),
+    })) {
+      return { success: false, deferred: 'commit-in-flight', error: 'A commit proposal is in progress; the interrupt runs when it settles.' };
+    }
     const session = await AISessionsRepository.get(sessionId);
     if (!session) {
       return { success: false, error: 'Session not found' };
@@ -927,6 +986,7 @@ export class AIService {
     workspacePath: string,
     targetWindow: Electron.BrowserWindow | null,
     source: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     // NIM-834: claude-code-cli sessions have no in-process turn driver — the SDK
     // dispatch below would call the provider's Phase 1 sendMessage stub and mark
@@ -934,15 +994,22 @@ export class AIService {
     // scheduled wakeups for CLI sessions). Route them onto the CLI's PTY
     // queue-drain rails instead: launch the genuine CLI if needed and let the
     // PID watcher's idle flush deliver the prompt.
-    let dispatchSession: { provider?: string; model?: string | null; worktreeId?: string | null } | null = null;
+    let dispatchSession: Awaited<ReturnType<typeof AISessionsRepository.get>> | null = null;
     try {
-      const { AISessionsRepository } = await import('@nimbalyst/runtime/storage/repositories/AISessionsRepository');
       dispatchSession = await AISessionsRepository.get(sessionId);
+      if (signal && !signal.aborted && (!dispatchSession || dispatchSession.isArchived)) {
+        this.getQueueDrive().cancelHeldReport(sessionId);
+        return false;
+      }
     } catch (lookupError) {
       logger.main.warn(`[AIService] ${source}: provider lookup failed before queued dispatch:`, lookupError);
+      if (signal) throw lookupError; // Retry the background report once eligibility can be checked.
+    }
+    if (signal?.aborted) {
+      return false;
     }
     if (dispatchSession?.provider === 'claude-code-cli') {
-      return this.dispatchQueuedPromptToClaudeCliSession(sessionId, workspacePath, dispatchSession, source);
+      return this.dispatchQueuedPromptToClaudeCliSession(sessionId, workspacePath, dispatchSession, source, signal);
     }
 
     const { getQueuedPromptsStore } = await import('../RepositoryManager');
@@ -956,44 +1023,27 @@ export class AIService {
     let settledChildErrored = false;
 
     return tryClaimAndDispatchNextQueuedPrompt({
+      signal,
       continueQueuedPromptChain: (nextSessionId, nextWorkspacePath, nextTargetWindow, nextSource) =>
         this.continueQueuedPromptChain(nextSessionId, nextWorkspacePath, nextTargetWindow, nextSource),
       logError: (message, error) => logger.main.error(message, error),
       logInfo: (message) => logger.main.info(message),
       resolveLiveWindow: findWindowByWorkspace,
+      resolveSessionTitle: async (id) => (await AISessionsRepository.get(id))?.title ?? undefined,
+      canBypassChainGuard: () => canDispatchIntoDrain(sessionId),
+      isLeadTurnPending: () => isLeadTurnPending(sessionId),
       onAfterSettled: async () => {
         try {
           const { AISessionsRepository } = await import('@nimbalyst/runtime/storage/repositories/AISessionsRepository');
-          const childSession = await AISessionsRepository.get(sessionId);
-          if (!childSession?.createdBySessionId) return;
-
-          // Honor fire-and-forget. spawn_session sets metadata.notifyParent=false
-          // on the child for /launch-new-session-style hand-offs where the parent
-          // does not want to be re-driven when the child settles. Without this
-          // guard, every child settle wakes the parent unconditionally, which
-          // re-drives the meta-agent in a loop. Matches the guard in
-          // MetaAgentService.handleChildSessionEvent.
-          const childMetadata = (childSession.metadata as Record<string, unknown> | undefined) ?? undefined;
-          if (childMetadata && childMetadata.notifyParent === false) return;
-
-          // Do not re-drive the parent when the child chain just settled in
-          // 'error'. A failed child (e.g. an antigravity 429) has no result to
-          // deliver, and waking the parent on every such settle is the meta-agent
-          // spin loop. Native children settle 'completed', so this is a no-op for
-          // them. settledChildErrored is captured in onChainSettled before
-          // endSession evicts the child's in-memory state.
-          if (settledChildErrored) return;
-
-          const metaSession = await AISessionsRepository.get(childSession.createdBySessionId);
-          if (!metaSession?.workspacePath) return;
-
-          const stateManager = getSessionStateManager();
-          const metaState = stateManager.getSessionState(metaSession.id);
-          const metaStatus = metaState?.status || 'idle';
-          if (metaStatus === 'idle' || metaStatus === 'error') {
-            logger.main.info(`[AIService] ${source}: waking meta-agent ${metaSession.id} after child ${sessionId} completed`);
-            this.requestQueueDrive(metaSession.id, metaSession.workspacePath, 'meta-agent');
-          }
+          await wakeParentAfterChildSettle({
+            childSessionId: sessionId,
+            source,
+            settledChildErrored,
+            getSession: (id) => AISessionsRepository.get(id),
+            getSessionStatus: (id) => getSessionStateManager().getSessionState(id)?.status,
+            requestQueueDrive: (id, path) => this.requestQueueDrive(id, path, 'meta-agent'),
+            logInfo: (message) => logger.main.info(message),
+          });
         } catch (metaErr) {
           logger.main.error(`[AIService] ${source}: error checking meta-agent wakeup:`, metaErr);
         }
@@ -1011,6 +1061,7 @@ export class AIService {
         settledChildErrored = stateManager.getSessionState(settledSessionId)?.status === 'error';
         logger.main.info(`[AIService] ${settledSource}: chain settled for session ${settledSessionId}, ending session`);
         await stateManager.endSession(settledSessionId);
+        signalSessionWebhook(settledSessionId, settledChildErrored ? 'failed' : 'completed');
         this.hooklessWatcher.scheduleStop(settledSessionId, 500);
       },
       onPromptClaimed: ({ sessionId: claimedSessionId, promptId }) => {
@@ -1048,6 +1099,7 @@ export class AIService {
     workspacePath: string,
     session: { model?: string | null; worktreeId?: string | null },
     source: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     let cwd: string | undefined;
     if (session.worktreeId) {
@@ -1066,10 +1118,16 @@ export class AIService {
     return dispatchQueuedPromptToClaudeCli(
       {
         isTerminalActive: (id) => terminalManager.isTerminalActive(id),
-        ensureSession: (input) => ensureClaudeCliSession(input),
+        ensureSession: (input) => {
+          signal?.throwIfAborted();
+          return ensureClaudeCliSession(input, signal);
+        },
         getLiveTurnState: (id) => terminalManager.getClaudeCliLiveTurnState(id),
         getSnapshotStatus: (id) => getSessionStateManager().getSessionState(id)?.status ?? null,
-        flushNext: (id, ws) => flushNextClaudeCliQueuedPromptForSession(id, ws),
+        flushNext: (id, ws) => {
+          signal?.throwIfAborted();
+          return flushNextClaudeCliQueuedPromptForSession(id, ws, signal);
+        },
         logInfo: (message) => logger.main.info(`[AIService] ${source}: ${message}`),
         logWarn: (message) => logger.main.warn(`[AIService] ${source}: ${message}`),
       },
@@ -1134,6 +1192,8 @@ export class AIService {
       return { success: false, error: 'Session not found' };
     }
 
+    if (shouldForceIdleOnCancel(getSessionStateManager().getSessionState(sessionId))) signalSessionWebhook(sessionId, 'cancelled');
+
     if (session.provider === 'claude-code-cli') {
       const terminalManager = getTerminalSessionManager();
       if (!terminalManager.isTerminalActive(sessionId)) {
@@ -1176,6 +1236,7 @@ export class AIService {
         logger.main.error('[AIService] cancelRequest: sweepExecutingForSession failed:', sweepErr);
       }
 
+      signalSessionWebhook(sessionId, 'cancelled');
       await provider.interruptCurrentTurn();
       this.analytics.sendEvent('cancel_ai_request', { provider: providerType });
       await this.forceSessionIdleOnCancel(sessionId);
@@ -1183,6 +1244,7 @@ export class AIService {
     }
 
     console.warn(`[AIService] Cancel: no active provider for session ${sessionId} - clearing stale running state`);
+    signalSessionWebhook(sessionId, 'cancelled');
     await this.forceSessionIdleOnCancel(sessionId);
     return { success: true };
   }
@@ -1287,12 +1349,9 @@ export class AIService {
             };
 
             // Store /context data in currentContext (snapshot of context window)
-            // Preserve cumulative input/output tokens from modelUsage
+            // Preserve every cumulative counter (tokens, cache, cost, baselines)
             const tokenUsage = {
-              inputTokens: currentUsage.inputTokens,
-              outputTokens: currentUsage.outputTokens,
-              totalTokens: currentUsage.totalTokens,
-              costUSD: currentUsage.costUSD,
+              ...currentUsage,
               // Legacy fields for backward compatibility
               contextWindow: parsedUsage.contextWindow,
               categories: parsedUsage.categories,
@@ -1311,20 +1370,7 @@ export class AIService {
             // Push context usage to mobile sync
             const syncProvider = getSyncProvider();
             if (syncProvider) {
-              try {
-                const outcome = await syncProvider.pushChange(session.id, {
-                  type: 'metadata_updated',
-                  metadata: {
-                    currentContext: {
-                      tokens: parsedUsage.totalTokens,
-                      contextWindow: parsedUsage.contextWindow,
-                    },
-                  },
-                });
-                warnIfUnpublished(message => logger.main.warn(message), session.id, '[AIService] Failed to publish sync change', outcome);
-              } catch (error) {
-                logger.main.warn(`[AIService] Failed to publish sync change for session ${session.id}:`, error);
-              }
+              await publishContextUsage(syncProvider, session.id, { tokens: parsedUsage.totalTokens, contextWindow: parsedUsage.contextWindow });
             }
 
             // Also send IPC event to update UI immediately
@@ -1390,7 +1436,7 @@ export class AIService {
       publishQueueStateToSync: (sessionId) => this.publishQueueStateToSync(sessionId),
       driveQueuedPrompts: (sessionId, workspacePath, reason) => this.driveQueuedPrompts(sessionId, workspacePath, reason),
       forceSessionIdleOnCancel: (sessionId) => this.forceSessionIdleOnCancel(sessionId),
-      interruptCurrentTurn: (sessionId) => this.interruptCurrentTurn(sessionId),
+      interruptCurrentTurn: (sessionId, options) => this.interruptCurrentTurn(sessionId, options),
 
       createToolHandler: (webContents, documentContext, sessionId, workspaceId) =>
         this.createToolHandler(webContents, documentContext, sessionId, workspaceId),
@@ -1526,6 +1572,7 @@ export class AIService {
   }
 
   public destroy() {
+    this.queueDriveService?.dispose();
     try {
       // Clean up all providers with error handling
       ProviderFactory.destroyAll();

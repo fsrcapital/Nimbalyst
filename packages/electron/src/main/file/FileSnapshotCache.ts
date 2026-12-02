@@ -6,11 +6,31 @@ import { GitCatFileBatch } from './GitCatFileBatch';
 
 function execFileAsync(cmd: string, args: string[], opts: { cwd?: string; timeout?: number; maxBuffer?: number } = {}): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, opts, (error, stdout, stderr) => {
+    // windowsHide: every caller runs git, which otherwise flashes a console window on Windows (#1839).
+    execFile(cmd, args, { ...opts, windowsHide: true }, (error, stdout, stderr) => {
       if (error) reject(error);
       else resolve({ stdout: stdout as string, stderr: stderr as string });
     });
   });
+}
+
+/**
+ * Paths from `git status --porcelain -z`. Without `-z` git quotes and escapes
+ * names with spaces or non-ASCII characters, which then never resolve on disk.
+ * A rename or copy record is followed by its source path as a separate entry;
+ * that entry is skipped because only the destination exists in the worktree.
+ */
+export function parseDirtyPathsPorcelainZ(stdout: string): string[] {
+  const records = stdout.split('\0');
+  const paths: string[] = [];
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index];
+    if (record.length < 4) continue;
+    const status = record.slice(0, 2);
+    paths.push(record.slice(3));
+    if (status.includes('R') || status.includes('C')) index++;
+  }
+  return paths;
 }
 
 const BINARY_EXTENSIONS = new Set([
@@ -52,6 +72,8 @@ export class FileSnapshotCache {
    * twelve of them accounted for 22.4s of a single 23s freeze.
    */
   private catFile: GitCatFileBatch | null = null;
+  /** The cap warning fires once per session; per-file logging flooded main.log (#1599). */
+  private capWarned = false;
 
   async startSession(workspacePath: string, sessionId: string): Promise<void> {
     this.stopSession();
@@ -78,6 +100,7 @@ export class FileSnapshotCache {
     this.startSha = null;
     this.catFile?.dispose();
     this.catFile = null;
+    this.capWarned = false;
   }
 
   async getBeforeState(filePath: string): Promise<string | null> {
@@ -149,7 +172,15 @@ export class FileSnapshotCache {
 
     // Enforce memory cap - skip caching if over limit (git fallback still works)
     if (this.totalBytes + byteLen > MAX_CACHE_BYTES && existing === undefined) {
-      logger.main.warn('[FileSnapshotCache] Memory cap reached, skipping cache for:', filePath);
+      if (!this.capWarned) {
+        this.capWarned = true;
+        logger.main.warn('[FileSnapshotCache] Memory cap reached; further files use git fallback only:', {
+          sessionId: this.sessionId,
+          fileCount: this.cache.size,
+          totalBytes: this.totalBytes,
+          firstSkipped: filePath,
+        });
+      }
       return;
     }
 
@@ -190,23 +221,12 @@ export class FileSnapshotCache {
       // `--no-optional-locks` keeps this read-only status from refreshing (and
       // so locking) `.git/index`, where it would contend with concurrent git
       // writers such as the commit path (NIM-2285).
-      const { stdout } = await execFileAsync('git', ['--no-optional-locks', 'status', '--porcelain'], {
+      const { stdout } = await execFileAsync('git', ['--no-optional-locks', 'status', '--porcelain', '-z'], {
         cwd: workspacePath,
         timeout: 10000,
         maxBuffer: 5_000_000, // 5MB cap on git status output
       });
-      const dirtyFiles = new Set<string>();
-      for (const line of stdout.split('\n')) {
-        if (!line.trim()) continue;
-        const status = line.slice(0, 2);
-        let filePart = line.slice(3).trim();
-        if (!filePart) continue;
-        if (status.startsWith('R') || status.startsWith('C')) {
-          const parts = filePart.split('->').map((part) => part.trim());
-          filePart = parts[parts.length - 1] || filePart;
-        }
-        dirtyFiles.add(filePart);
-      }
+      const dirtyFiles = new Set(parseDirtyPathsPorcelainZ(stdout));
 
       if (dirtyFiles.size > MAX_DIRTY_FILES) {
         logger.main.warn(`[FileSnapshotCache] ${dirtyFiles.size} dirty files exceeds limit of ${MAX_DIRTY_FILES}, caching only first ${MAX_DIRTY_FILES} (rest use git fallback)`);
@@ -294,7 +314,9 @@ export class FileSnapshotCache {
     if (!this.catFile) {
       this.catFile = new GitCatFileBatch(workspacePath, { maxObjectBytes: MAX_FILE_SIZE });
     }
-    const content = await this.catFile.read(sha, relativePath);
+    // Git object names use slash-separated tree paths on every platform.
+    const gitPath = relativePath.split(path.sep).join('/');
+    const content = await this.catFile.read(sha, gitPath);
     if (content === null) {
       throw new Error(`not in ${sha}: ${relativePath}`);
     }

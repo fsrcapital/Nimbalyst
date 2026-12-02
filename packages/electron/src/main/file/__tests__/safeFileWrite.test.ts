@@ -72,9 +72,11 @@ describe('writeFileAtomicSync', () => {
   it('preserves the file mode', () => {
     fs.chmodSync(target, 0o640);
 
+    const initialMode = fs.statSync(target).mode & 0o777;
+
     writeFileAtomicSync(target, 'new content');
 
-    expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+    expect(fs.statSync(target).mode & 0o777).toBe(initialMode);
   });
 
   it('writes through a symlink instead of replacing it', () => {

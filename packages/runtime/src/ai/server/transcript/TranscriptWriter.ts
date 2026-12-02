@@ -55,12 +55,16 @@ export class TranscriptWriter {
       inputType?: 'user' | 'system_message';
       attachments?: UserMessagePayload['attachments'];
       createdAt?: Date;
+      promptActor?: UserMessagePayload['promptActor'];
+      promptOrigin?: string;
     },
   ): Promise<TranscriptEvent> {
     const payload: UserMessagePayload = {
       mode: options?.mode ?? 'agent',
       inputType: options?.inputType ?? 'user',
       ...(options?.attachments ? { attachments: options.attachments } : {}),
+      ...(options?.promptActor ? { promptActor: options.promptActor } : {}),
+      ...(options?.promptOrigin ? { promptOrigin: options.promptOrigin } : {}),
     };
 
     return this.insertEvent(sessionId, {
@@ -79,6 +83,7 @@ export class TranscriptWriter {
       mode?: 'agent' | 'planning' | 'auto';
       createdAt?: Date;
       thinking?: string;
+      progressUpdate?: boolean;
       thinkingSignature?: string;
       model?: string;
     },
@@ -115,6 +120,7 @@ export class TranscriptWriter {
     const payload: AssistantMessagePayload = {
       mode,
       ...(options?.thinking !== undefined ? { thinking: options.thinking } : {}),
+      ...(options?.progressUpdate ? { progressUpdate: true } : {}),
       ...(options?.thinkingSignature !== undefined
         ? { thinkingSignature: options.thinkingSignature }
         : {}),

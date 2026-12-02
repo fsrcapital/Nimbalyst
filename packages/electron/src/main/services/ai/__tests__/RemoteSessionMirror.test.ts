@@ -31,6 +31,27 @@ function fixture() {
 
 afterEach(() => vi.useRealTimers());
 describe('remote desktop mirrors', () => {
+  it('reports the trimmed local device name, or null without a provider or with a blank name', () => {
+    const f = fixture();
+    expect(f.mirror.localDeviceName()).toBeNull();
+    f.provider.getLocalDeviceInfo = () => ({ deviceId: 'desktop', name: '  Greg-PC ' }) as never;
+    expect(f.mirror.localDeviceName()).toBe('Greg-PC');
+    f.provider.getLocalDeviceInfo = () => ({ deviceId: 'desktop', name: '   ' }) as never;
+    expect(f.mirror.localDeviceName()).toBeNull();
+    f.mirror.setProvider(null);
+    expect(f.mirror.localDeviceName()).toBeNull();
+  });
+  it('counts descendants recursively without crossing workspace or host boundaries', async () => {
+    const f = fixture();
+    f.provider.fetchIndex.mockResolvedValue({ sessions: [f.entry,
+      { ...f.entry, sessionId: 'child', parentSessionId: 'remote' },
+      { ...f.entry, sessionId: 'leaf', parentSessionId: 'child' },
+      { ...f.entry, sessionId: 'foreign', parentSessionId: 'remote', hostDeviceId: 'sandbox-2' },
+    ], projects: [] } as any);
+    const rows = await f.mirror.list('/repo', []);
+    expect(rows.find(row => row.id === 'remote')).toMatchObject({ childCount: 1, descendantCount: 2 });
+    expect(rows.find(row => row.id === 'child')).toMatchObject({ childCount: 1, descendantCount: 1 });
+  });
   it.each([true, false])('logs the provider reason and retains the user-facing queue failure (retryable=%s)', async (retryable) => {
     const f = fixture();
     const warn = vi.spyOn(logger.main, 'warn').mockImplementation(() => {});

@@ -152,6 +152,7 @@ export const HOST_TOOLS: readonly string[] = [
   'list_recent_sessions',
   'schedule_wakeup',
   'update_session_board',
+  'list_citable_inputs',
   // Child-session orchestration (was nimbalyst-meta-agent)
   'create_session',
   'spawn_session',
@@ -163,6 +164,7 @@ export const HOST_TOOLS: readonly string[] = [
   'get_session_result',
   'list_spawned_sessions',
   'list_worktrees',
+  'consume_session_inbox',
   // NOTE: `applyDiff` / `streamContent` are intentionally NOT declared here.
   // They have live CallTool handlers (httpServer switch) + renderer IPC
   // listeners, but no ListTools schema — they are deliberately unadvertised so
@@ -218,12 +220,17 @@ export const SITUATIONAL_TOOLS: readonly string[] = [
   // project canvas presence: an attention declaration, never a lock
   'declareCanvasWorkingSet',
   'releaseCanvasWorkingSet',
-  // shared-index (first-class shared folders + documents) management
+  // Pages: the Team and Personal page trees
   'createSharedDoc',
   'createSharedFolder',
+  'importFileToPages',
   'moveSharedItem',
   'renameSharedItem',
   'deleteSharedItem',
+  'listPages',
+  'searchPages',
+  'setPageType',
+  'setPageFields',
   // read-only organization/resource discovery for cross-user collaboration
   'findOrgMembers',
   'getResourceSharingStatus',

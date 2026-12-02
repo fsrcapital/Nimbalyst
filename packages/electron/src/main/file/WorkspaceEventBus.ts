@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as fsPromises from 'fs/promises';
 import * as path from 'path';
 import { RecoveringFileWatcher } from './RecoveringFileWatcher';
-import { createWorkspaceNativeWatcher, drainNativeFileEvents, supportsRecursiveWatch, type NativeWatchHandle } from './WorkspaceNativeWatcher';
+import { addNativeWatchPath, createWorkspaceNativeWatcher, drainNativeFileEvents, supportsRecursiveWatch, type NativeWatchHandle } from './WorkspaceNativeWatcher';
 import { deliverObservedFileEvent, drainRenameEvents } from './WorkspaceEventDelivery';
 import { pathExistsAfterRename } from './pathExistsAfterRename';
 import type { FileWatchHealth } from '../../shared/fileWatchHealth';
@@ -11,6 +11,7 @@ import { ATOMIC_WRITE_TEMP_SUFFIX, RECOVERY_SNAPSHOT_INFIX } from './safeFileWri
 import { logger } from '../utils/logger';
 import { shouldExcludeDir } from '../utils/fileFilters';
 import { isPathInWorkspace } from '../utils/workspaceDetection';
+import { validateWorkspaceWatchPath } from './workspaceWatchSafety';
 
 /**
  * .git is always ignored — it's an internal data structure, never user content.
@@ -95,39 +96,6 @@ function pathContainsExcludedDir(relativePath: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Workspace path safety
-// ---------------------------------------------------------------------------
-
-/**
- * Minimum depth from filesystem root for a workspace path to be watchable.
- * Paths like `/`, `/Users`, `/home` are too broad and would flood FSEvents.
- */
-const MIN_WORKSPACE_DEPTH = 3;
-
-/**
- * Returns the depth of a path from the filesystem root.
- * `/` = 0, `/Users` = 1, `/Users/ghinkle` = 2, `/Users/ghinkle/project` = 3
- */
-function pathDepth(p: string): number {
-  const resolved = path.resolve(p);
-  const segments = resolved.split(path.sep).filter(Boolean);
-  return segments.length;
-}
-
-/**
- * Validate that a workspace path is safe to watch recursively.
- * Returns an error message if unsafe, or null if safe.
- */
-function validateWorkspacePath(workspacePath: string): string | null {
-  const depth = pathDepth(workspacePath);
-  if (depth < MIN_WORKSPACE_DEPTH) {
-    return `Workspace path "${workspacePath}" is too shallow (depth ${depth}, minimum ${MIN_WORKSPACE_DEPTH}). ` +
-      `Watching this path would monitor the entire filesystem and freeze the process.`;
-  }
-  return null;
-}
-
-// ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
@@ -170,6 +138,25 @@ const REPLAY_BUFFER_MAX = 50;
 const REPLAY_BUFFER_TTL_MS = 5000;
 
 let gitignoreChangeHandler: GitignoreChangeHandler | null = null;
+
+const INOTIFY_WATCH_LIMIT_PATH = '/proc/sys/fs/inotify/max_user_watches';
+
+/** Actionable text for the first ENOSPC of a run: retries cannot raise the OS watch limit. */
+function describeWatchLimitFailure(workspacePath: string, nextRetryAt: number | undefined): string {
+  const retry = nextRetryAt === undefined ? ''
+    : ` Next retry in ${Math.max(0, Math.round((nextRetryAt - Date.now()) / 1000))}s.`;
+  if (process.platform !== 'linux') {
+    return `[WorkspaceEventBus] File watch limit reached for ${workspacePath} (ENOSPC); add large folders to .gitignore.${retry}`;
+  }
+  let limit = '';
+  try {
+    const value = Number.parseInt(fs.readFileSync(INOTIFY_WATCH_LIMIT_PATH, 'utf-8'), 10);
+    if (Number.isFinite(value)) limit = ` (${value})`;
+  } catch {
+    // The limit is only context for the message.
+  }
+  return `[WorkspaceEventBus] inotify watch limit${limit} reached for ${workspacePath}; add large folders to .gitignore or raise fs.inotify.max_user_watches.${retry}`;
+}
 
 interface BusEntry {
   lifecycle: RecoveringFileWatcher<NativeWatchHandle>;
@@ -442,6 +429,11 @@ export async function drainWorkspaceEvents(workspace: string): Promise<void> {
   await drainRenameEvents(key);
 }
 
+/** Whether the installed handle's initial scan is still running (Linux). */
+function isScanning(entry: BusEntry): boolean {
+  return entry.lifecycle.health.state === 'starting';
+}
+
 /** Global registry of shared watchers, keyed by normalized workspace path. */
 const busEntries = new Map<string, BusEntry>();
 
@@ -470,7 +462,7 @@ export async function subscribe(
     await existing.lifecycle.start();
     return;
   }
-  const validationError = validateWorkspacePath(key);
+  const validationError = validateWorkspaceWatchPath(key);
   if (validationError) throw new Error(validationError);
 
   const entry: BusEntry = {
@@ -478,7 +470,7 @@ export async function subscribe(
     workspaceAbs: key, workspaceGitignoreFilter: ignore(), nestedGitignoreCache: new Map(),
     gitRootDirCache: new Map(), gitignoreBypassPaths: new Set(), bypassOwners: new Map(), replayBuffer: [],
   };
-  entry.lifecycle = new RecoveringFileWatcher(async (current, fail) => {
+  entry.lifecycle = new RecoveringFileWatcher(async (current, fail, ready) => {
     const filter = await loadGitignoreFilter(key);
     if (!current()) return { close() {} } as NativeWatchHandle;
     entry.workspaceGitignoreFilter = filter;
@@ -492,13 +484,21 @@ export async function subscribe(
           (isGitignoredScoped(filePath, key, entry) && getGitignoreAction(filePath, entry) === 'drop'));
       },
       (type, filePath, observedAt) => deliverNativeEvent(entry, type, filePath, current, observedAt),
+      ready,
     );
-    if (watcher && 'add' in watcher) {
-      for (const file of new Set([...entry.expandedPaths, ...entry.gitignoreBypassPaths])) watcher.add(file);
+    for (const file of new Set([...entry.expandedPaths, ...entry.gitignoreBypassPaths])) {
+      addNativeWatchPath(watcher, file, true);
     }
     return watcher;
   }, health => {
-    logger.main.info('[WorkspaceEventBus] Watcher health:', { workspacePath: key, ...health, subscriberCount: entry.listeners.size });
+    // Routine startup/stop is diagnostic; retain failures and successful recovery.
+    const logHealth = health.state === 'recovering' ? logger.main.warn
+      : health.state === 'watching' && health.generation > 1 ? logger.main.info
+      : logger.main.debug;
+    logHealth('[WorkspaceEventBus] Watcher health:', { workspacePath: key, ...health, subscriberCount: entry.listeners.size });
+    if (health.state === 'recovering' && health.reason === 'ENOSPC' && entry.lifecycle.capacityFailureCount === 1) {
+      logger.main.warn(describeWatchLimitFailure(key, health.nextRetryAt));
+    }
     for (const subscriber of entry.listeners.values()) {
       try { subscriber.onHealthChanged?.(health); }
       catch (error) { logger.main.error('[WorkspaceEventBus] Health listener failed:', error); }
@@ -578,9 +578,7 @@ export function addWatchedPath(workspacePath: string, folderPath: string): void 
 
   entry.expandedPaths.add(folderPath);
   const watcher = entry.lifecycle.handle;
-  if (watcher && 'add' in watcher) {
-    watcher.add(folderPath);
-  }
+  if (watcher) addNativeWatchPath(watcher, folderPath, isScanning(entry));
 }
 
 /**
@@ -620,9 +618,7 @@ export function addGitignoreBypass(workspacePath: string, absolutePath: string, 
 
   // On Linux, ensure chokidar watches this specific path
   const watcher = entry.lifecycle.handle;
-  if (!supportsRecursiveWatch && watcher && 'add' in watcher) {
-    watcher.add(absolutePath);
-  }
+  if (!supportsRecursiveWatch && watcher) addNativeWatchPath(watcher, absolutePath, isScanning(entry));
 
   // Replay any recently dropped events for this path
   replayDroppedEvents(entry, normalizedPath);

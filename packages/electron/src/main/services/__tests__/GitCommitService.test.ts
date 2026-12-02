@@ -10,6 +10,7 @@ import {
   executeGitCommit,
 } from '../GitCommitService';
 import { assertGitSandbox, gitSandboxEnv } from '../testSupport/gitTestSandbox';
+import { gitOperationLock } from '../GitOperationLock';
 
 const execFileAsync = promisify(execFile);
 
@@ -56,10 +57,77 @@ async function initScratchRepo(cwd: string): Promise<void> {
   await git(['config', 'user.email', 'test@example.com'], cwd);
   await git(['config', 'user.name', 'Test User'], cwd);
   await git(['config', 'commit.gpgsign', 'false'], cwd);
+  // executeGitCommit inherits process.env, so a developer's global core.hooksPath
+  // would replace the hooks these tests write into .git/hooks.
+  await git(['config', 'core.hooksPath', path.join(cwd, '.git', 'hooks')], cwd);
   assertGitSandbox(cwd, testTempRoot);
 }
 
 describe('GitCommitService', () => {
+  it('commits both selected sides of a staged case-only rename with the latest contents', async () => {
+    await initScratchRepo(tmpRoot);
+    await git(['config', 'core.ignoreCase', 'true'], tmpRoot);
+    await fs.writeFile(path.join(tmpRoot, 'tasks.md'), 'initial\n');
+    await git(['add', 'tasks.md'], tmpRoot);
+    await git(['commit', '-qm', 'baseline'], tmpRoot);
+    await git(['mv', '-f', 'tasks.md', 'TASKS.md'], tmpRoot);
+    await fs.writeFile(path.join(tmpRoot, 'TASKS.md'), 'edited after rename\n');
+    await fs.writeFile(path.join(tmpRoot, 'unrelated'), 'keep staged\n');
+    await git(['add', 'unrelated'], tmpRoot);
+
+    const originalHead = await gitOutput(['rev-parse', 'HEAD'], tmpRoot);
+    const incomplete = await executeGitCommit(tmpRoot, 'only the destination', ['TASKS.md']);
+    expect(incomplete.success).toBe(false);
+    expect(await gitOutput(['rev-parse', 'HEAD'], tmpRoot)).toBe(originalHead);
+
+    const result = await executeGitCommit(tmpRoot, 'rename tasks', ['TASKS.md', 'tasks.md']);
+
+    expect(result.success, result.error).toBe(true);
+    expect(await gitOutput(['ls-tree', '--name-only', 'HEAD'], tmpRoot)).toBe('TASKS.md\n');
+    expect(await gitOutput(['show', 'HEAD:TASKS.md'], tmpRoot)).toBe('edited after rename\n');
+    expect(await gitOutput(['status', '--porcelain'], tmpRoot)).toBe('A  unrelated\n');
+  });
+
+  it.each([
+    ['build.log', 'BUILD.log'],
+    ['docs/tasks.md', 'Docs/tasks.md'],
+    ['docs/tasks.md', 'Docs/TASKS.md'],
+  ])('commits the staged rename from %s to %s', async (source, destination) => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'nim-case-rename-'));
+    try {
+      await initScratchRepo(repo);
+      assertGitSandbox(repo, os.tmpdir());
+      await git(['config', 'core.ignoreCase', 'true'], repo);
+      await fs.mkdir(path.dirname(path.join(repo, source)), { recursive: true });
+      await fs.writeFile(path.join(repo, source), 'original');
+      await git(['add', '--', source], repo);
+      await fs.writeFile(path.join(repo, '.gitignore'), '*.log\n');
+      await git(['add', '.gitignore'], repo);
+      await git(['commit', '-qm', 'baseline'], repo);
+
+      // An intermediate name works on both case-sensitive and insensitive volumes.
+      await git(['mv', source, 'intermediate'], repo);
+      if (path.dirname(source) !== path.dirname(destination)) {
+        await fs.rmdir(path.join(repo, path.dirname(source)));
+        await fs.mkdir(path.join(repo, path.dirname(destination)));
+      }
+      await git(['mv', 'intermediate', destination], repo);
+      await fs.writeFile(path.join(repo, destination), 'latest');
+      await fs.writeFile(path.join(repo, 'unrelated.log'), 'ignored');
+
+      const rejected = await executeGitCommit(repo, 'includes ignored file', [source, destination, 'unrelated.log']);
+      expect(rejected.success).toBe(false);
+      assertGitSandbox(repo, os.tmpdir());
+      const result = await executeGitCommit(repo, 'rename selected file', [source, destination]);
+      expect(result.success, result.error).toBe(true);
+      expect(await gitOutput(['ls-tree', '-r', '--name-only', 'HEAD'], repo)).toBe(`.gitignore\n${destination}\n`);
+      expect(await gitOutput(['show', `HEAD:${destination}`], repo)).toBe('latest');
+      expect(await gitOutput(['status', '--porcelain'], repo)).toBe('');
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  });
+
   it('rejects an empty proposal without committing the current index', async () => {
     await initScratchRepo(tmpRoot);
     await fs.writeFile(path.join(tmpRoot, 'already-staged.txt'), 'keep\n', 'utf8');
@@ -81,6 +149,25 @@ describe('GitCommitService', () => {
 
     expect(result.success).toBe(true);
     expect(result.commitHash).toBeTruthy();
+  });
+
+  // #1682: a Stop that arrives while the commit still waits for the repo lock means no commit.
+  it('does not commit when the abort signal fired while it waited for the lock', async () => {
+    await initScratchRepo(tmpRoot);
+    const file = path.join(tmpRoot, 'a.txt');
+    await fs.writeFile(file, 'hello\n', 'utf8');
+    let release!: () => void;
+    const holder = gitOperationLock.withLock(tmpRoot, 'test-holder', () => new Promise<void>(resolve => { release = resolve; }));
+    const controller = new AbortController();
+    const pending = executeGitCommit(tmpRoot, 'must not land', [file], { signal: controller.signal });
+    controller.abort();
+    release();
+    await holder;
+
+    const result = await pending;
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/cancelled before it started/);
+    await expect(gitOutput(['rev-parse', '--verify', 'HEAD'], tmpRoot)).rejects.toThrow();
   });
 
   it('ignores inherited repository-selection env and commits only in the requested workspace', async () => {

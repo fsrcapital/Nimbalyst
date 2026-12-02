@@ -38,7 +38,14 @@ export async function sendFleetActivity(
   if (!syncProvider?.sendFleetActivity) return;
 
   try {
-    await syncProvider.sendFleetActivity(activity, shownOnDesktop);
+    // Keep delivery breadcrumbs available for targeted debugging without
+    // logging an ambient snapshot on every fleet transition by default.
+    const sent = await syncProvider.sendFleetActivity(activity, shownOnDesktop);
+    logger.main.debug(
+      `[fleetActivityPush] ${sent ? 'Sent' : 'Dropped (index socket not open)'}: ` +
+        `running=${activity.running} approval=${activity.needsApproval} decision=${activity.needsDecision} ` +
+        `failed=${activity.failed} stalled=${activity.stalled} unread=${activity.unread}`,
+    );
   } catch (err) {
     logger.main.warn('[fleetActivityPush] Failed to send fleet activity:', err);
   }

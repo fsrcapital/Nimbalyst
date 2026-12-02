@@ -1,11 +1,12 @@
 /**
  * ClaudeUsagePopover - Detailed usage information popover
  *
- * Shows both session (5-hour) and weekly (7-day) usage with progress bars
- * and reset times.
+ * Shows session (5-hour, when the plan has one) and weekly (7-day) usage with
+ * progress bars and reset times.
  */
 
 import React, { useEffect, RefObject } from 'react';
+import { limitRatio, formatLimitRatio, LIMIT_RATIO_EXPLANATION } from '../limitRatio';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
 import { ProviderIcon } from '@nimbalyst/runtime/ui/icons/ProviderIcons';
@@ -17,6 +18,7 @@ import {
 } from '../../store/atoms/claudeUsageAtoms';
 import { toggleGutterItemHiddenAtom } from '../../store/atoms/appSettings';
 import { useFloatingMenu, FloatingPortal } from '../../hooks/useFloatingMenu';
+import { WeeklyUsageHistory } from '../UsageHistory/WeeklyUsageHistory';
 
 interface ClaudeUsagePopoverProps {
   anchorRef: RefObject<HTMLElement | null>;
@@ -37,17 +39,18 @@ interface UsageSectionProps {
  * Calculate the percentage of time elapsed in the current window.
  * Returns a value between 0-100.
  */
-function calculateTimeElapsedPercent(resetsAt: string | null, windowDurationMs: number): number {
-  if (!resetsAt) return 0;
+function calculateTimeElapsedPercent(resetsAt: string | null, windowDurationMs: number): number | null {
+  if (!resetsAt || !Number.isFinite(windowDurationMs) || windowDurationMs <= 0) return null;
 
   const resetTime = new Date(resetsAt).getTime();
+  if (!Number.isFinite(resetTime)) return null;
   const now = Date.now();
   const windowStartTime = resetTime - windowDurationMs;
   const elapsedMs = now - windowStartTime;
 
   // Clamp to 0-100
   const percent = (elapsedMs / windowDurationMs) * 100;
-  return Math.max(0, Math.min(100, percent));
+  return Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : null;
 }
 
 const UsageSection: React.FC<UsageSectionProps> = ({
@@ -67,7 +70,12 @@ const UsageSection: React.FC<UsageSectionProps> = ({
 
   const colors = colorClasses[color] || colorClasses.muted;
   const timeElapsedPercent = calculateTimeElapsedPercent(resetsAt, windowDurationMs);
-  const isOverPacing = utilization > timeElapsedPercent;
+  const remainingMs = resetsAt ? Date.parse(resetsAt) - Date.now() : NaN;
+  // A reset time in the past means the window has rolled over and the data is stale,
+  // so the elapsed suffix and ratio would describe a window that no longer exists.
+  const windowExpired = remainingMs <= 0;
+  const ratio = limitRatio(remainingMs > 0 && remainingMs <= windowDurationMs ? timeElapsedPercent : null, utilization);
+  const isOverPacing = timeElapsedPercent !== null && utilization > timeElapsedPercent;
 
   return (
     <div className="claude-usage-section mb-4 last:mb-0">
@@ -88,15 +96,16 @@ const UsageSection: React.FC<UsageSectionProps> = ({
           style={{ width: `${Math.min(utilization, 100)}%` }}
         />
         {/* Pace marker - vertical line showing where you "should be" based on time elapsed */}
-        <div
+        {timeElapsedPercent !== null && <div
           className={`absolute top-0 h-full w-0.5 transition-all duration-300 ${isOverPacing ? 'bg-red-400' : 'bg-nim-text-muted'}`}
           style={{ left: `${timeElapsedPercent}%` }}
           title={`${Math.round(timeElapsedPercent)}% of window elapsed`}
-        />
+        />}
       </div>
+      {!windowExpired && <div className="text-[11px] text-nim-muted" title={LIMIT_RATIO_EXPLANATION}>Limit ratio: {formatLimitRatio(ratio)}</div>}
       <div className="flex items-center gap-1 text-[11px] text-nim-muted">
         <MaterialSymbol icon="schedule" size={12} className="opacity-70" />
-        <span>Resets in {formatResetTime(resetsAt)}</span>
+        <span>Resets in {formatResetTime(resetsAt)}{timeElapsedPercent !== null && !windowExpired ? ` [${Math.round(timeElapsedPercent)}% passed]` : ''}</span>
       </div>
     </div>
   );
@@ -179,14 +188,17 @@ export const ClaudeUsagePopover: React.FC<ClaudeUsagePopoverProps> = ({
             <div className="text-[13px] text-nim-error">{usage.error}</div>
           ) : (
             <>
-              <UsageSection
-                title="Session"
-                subtitle="5-hour window"
-                utilization={usage.fiveHour.utilization}
-                resetsAt={usage.fiveHour.resetsAt}
-                color={sessionColor as 'green' | 'yellow' | 'red' | 'muted'}
-                windowDurationMs={5 * 60 * 60 * 1000} // 5 hours
-              />
+              {/* Some plans have no 5-hour limit; the API sends five_hour: null */}
+              {usage.fiveHour && (
+                <UsageSection
+                  title="Session"
+                  subtitle="5-hour window"
+                  utilization={usage.fiveHour.utilization}
+                  resetsAt={usage.fiveHour.resetsAt}
+                  color={sessionColor as 'green' | 'yellow' | 'red' | 'muted'}
+                  windowDurationMs={5 * 60 * 60 * 1000} // 5 hours
+                />
+              )}
               <UsageSection
                 title="Weekly"
                 subtitle="7-day window"
@@ -226,6 +238,8 @@ export const ClaudeUsagePopover: React.FC<ClaudeUsagePopoverProps> = ({
             </>
           )}
         </div>
+
+        <WeeklyUsageHistory history={usage.weeklyHistory} />
 
         {/* Footer */}
         <div className="px-4 py-2 border-t border-nim flex flex-col gap-1.5">

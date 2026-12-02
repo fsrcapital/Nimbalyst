@@ -2,6 +2,7 @@
 
 import { EventEmitter } from "events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { setSessionWebhookListener } from '../../sessionWebhookSignals';
 
 const mocks = vi.hoisted(() => ({
   pushChange: vi.fn(),
@@ -14,6 +15,8 @@ const mocks = vi.hoisted(() => ({
     updateActivity: vi.fn(),
     endSession: vi.fn(),
     isSessionActive: vi.fn(() => false),
+    // No follow-up adopted the turn's query: the not-executing publish proceeds.
+    getSessionState: vi.fn(() => undefined),
   },
 }));
 
@@ -151,8 +154,13 @@ vi.mock("../mobilePushRequest", () => ({
   requestMobilePush: vi.fn(),
 }));
 
+vi.mock("../supersedeOpenQuestions", () => ({
+  supersedeOpenQuestions: vi.fn(async () => ({ superseded: [], skipped: [] })),
+}));
 vi.mock("../pendingPromptPersistence", () => ({
   setSessionPendingPrompt: vi.fn(),
+  hasSessionPendingPrompt: vi.fn(() => false),
+  onPendingPromptCleared: vi.fn(() => () => {}),
 }));
 vi.mock('../sessionInboxService', () => ({
   sessionInbox: { current: vi.fn(), begin: vi.fn(), end: vi.fn(async () => {}) },
@@ -175,6 +183,8 @@ vi.mock("../../../mcp/devAgentTools", () => ({
 vi.mock("../../MetaAgentService", () => ({
   MetaAgentService: { getInstance: vi.fn() },
 }));
+
+vi.mock("../wikiSkillAvailability", () => ({ isWikiSkillAvailable: () => false }));
 
 vi.mock("../../../utils/store", () => ({
   getDefaultEffortLevel: vi.fn(() => undefined),
@@ -250,6 +260,7 @@ async function runTurn(options: {
   session: Record<string, unknown>;
   provider: RecordingProvider;
   sessionManager?: Record<string, unknown>;
+  queued?: boolean;
 }) {
   mocks.providerFactory.createProvider.mockReturnValue(options.provider);
 
@@ -263,7 +274,7 @@ async function runTurn(options: {
     sendMessageHandler: null,
     processingQueuedPromptIds: new Set(),
     matchDebounceTimers: new Map(),
-    sessionsProcessingQueue: new Set(),
+    sessionsProcessingQueue: new Set(options.queued ? [options.session.id] : []),
     documentContextService: {
       prepareContext: vi.fn(() => ({ documentContext: {}, userMessageAdditions: {} })),
     },
@@ -293,6 +304,15 @@ describe("MessageStreamingHandler OpenCode turn config", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.providerFactory.getProvider.mockReturnValue(null);
+  });
+
+  it('records webhook failure when a queued provider returns normally after an in-band error', async () => {
+    const signal = vi.fn();
+    setSessionWebhookListener(signal);
+    try {
+      await runTurn({ session: openCodeSession(), provider: new RecordingProvider([{ type: 'error', error: 'Provider rejected the request' }]), queued: true });
+      expect(signal).toHaveBeenCalledWith('opencode-session', 'failed', 'Provider rejected the request');
+    } finally { setSessionWebhookListener(undefined); }
   });
 
   it("keeps the selected model through the final per-turn provider initialization", async () => {
@@ -332,6 +352,28 @@ describe("MessageStreamingHandler OpenCode turn config", () => {
   });
 });
 
+describe("MessageStreamingHandler provisional title", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.providerFactory.getProvider.mockReturnValue(null);
+  });
+
+  it("titles a fresh session from its first prompt but keeps a title its caller assigned", async () => {
+    const updateSessionTitle = vi.fn();
+    for (const [id, hasBeenNamed] of [["fresh-session", false], ["caller-named-session", true]] as const) {
+      await runTurn({
+        session: openCodeSession({ id, messages: [], hasBeenNamed }),
+        provider: new RecordingProvider(),
+        sessionManager: { updateSessionTitle },
+      });
+    }
+
+    expect(updateSessionTitle.mock.calls).toEqual([
+      ["fresh-session", "Prompt", { force: true, markAsNamed: false }],
+    ]);
+  });
+});
+
 describe("MessageStreamingHandler OpenCode context usage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -357,6 +399,8 @@ describe("MessageStreamingHandler OpenCode context usage", () => {
       inputTokens: 1_000,
       outputTokens: 200,
       totalTokens: 1_200,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
       contextWindow: 200_000,
       currentContext: { tokens: 12_500, contextWindow: 200_000 },
     });

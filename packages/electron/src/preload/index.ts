@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createIpcSubscriber } from './ipcSubscriptions.ts';
 import {ClaudeForWindowsInstallation} from "../main/services/CLIManager.ts";
 import type { GhCliStatus } from '../main/services/GhCliDetector.ts';
+import type { ProjectMoveJob } from '../main/ipc/ProjectMigrationHandlers.ts';
 import type { GitStatusChangedPayload } from '../main/services/GitStatusRefreshCoordinator.ts';
 import type {
   AppendLocalReplicaUpdateInput,
@@ -155,11 +156,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const handler = (_event: any, filePath: string) => callback(filePath);
     ipcRenderer.on('open-workspace-file', handler);
     return () => ipcRenderer.removeListener('open-workspace-file', handler);
-  },
-  onOpenDocument: (callback: (data: { path: string }) => void) => {
-    const handler = (_event: any, data: { path: string }) => callback(data);
-    ipcRenderer.on('open-document', handler);
-    return () => ipcRenderer.removeListener('open-document', handler);
   },
   onOpenWorkspaceFromCLI: (callback: (workspacePath: string) => void) => {
     const handler = (_event: any, workspacePath: string) => callback(workspacePath);
@@ -370,7 +366,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('share:delete', options) as Promise<{ success: boolean; error?: string }>,
   getShareKeys: () =>
     ipcRenderer.invoke('share:getKeys') as Promise<Record<string, string>>,
-  shareFileAsLink: (options: { filePath: string; expirationDays?: number; personalOrgId?: string }) =>
+  shareFileAsLink: (options: { filePath: string; expirationDays?: number; personalOrgId?: string; mermaidSvgs?: Record<string, string> }) =>
     ipcRenderer.invoke('share:fileAsLink', options) as Promise<{ success: boolean; url?: string; shareId?: string; isUpdate?: boolean; encryptionKey?: string; owningPersonalOrgId?: string; error?: string }>,
   getShareExpirationPreference: () =>
     ipcRenderer.invoke('share:getExpirationPreference') as Promise<number>,
@@ -400,7 +396,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   createFile: (filePath: string, content: string) => ipcRenderer.invoke('create-file', filePath, content),
   createFolder: (folderPath: string) => ipcRenderer.invoke('create-folder', folderPath),
   switchWorkspaceFile: (filePath: string) => ipcRenderer.invoke('switch-workspace-file', filePath),
-  readFileContent: (filePath: string, options?: { binary?: boolean }) => ipcRenderer.invoke('read-file-content', filePath, options),
+  readFileContent: (filePath: string, options?: { binary?: boolean; skipVideoContent?: boolean }) => ipcRenderer.invoke('read-file-content', filePath, options),
 
   // File context menu operations
   renameFile: (oldPath: string, newName: string) => ipcRenderer.invoke('rename-file', oldPath, newName),
@@ -419,6 +415,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   copyImageToClipboard: (payload: { filePath?: string; dataUrl?: string }) =>
     ipcRenderer.invoke('copy-image-to-clipboard', payload),
   readClipboard: () => ipcRenderer.invoke('read-from-clipboard'),
+  readWindowsClipboardImage: () => ipcRenderer.invoke('read-image-from-windows-clipboard'),
 
   // File change event listeners
   onFileRenamed: (callback: (data: { oldPath: string; newPath: string }) => void) => {
@@ -746,7 +743,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('mcp:readCollabDoc', handler);
     return () => ipcRenderer.removeListener('mcp:readCollabDoc', handler);
   },
-  sendMcpReadCollabDocResult: (resultChannel: string, result: { success: boolean; content?: string; decisionState?: unknown; error?: string; code?: string }) => {
+  sendMcpReadCollabDocResult: (resultChannel: string, result: { success: boolean; content?: string; title?: string; documentType?: string; decisionState?: unknown; error?: string; code?: string }) => {
     ipcRenderer.send(resultChannel, result);
   },
   onMcpReadCollabDocComments: (callback: (data: any) => void) => {
@@ -819,8 +816,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   sendMcpCollabIndexResult: (resultChannel: string, result: { success: boolean; error?: string; [key: string]: unknown }) => {
     ipcRenderer.send(resultChannel, result);
   },
-  onMcpGetResourceSharingStatus: (callback: (data: { sourceId: string; resultChannel: string }) => void) => {
-    const handler = (_event: any, data: { sourceId: string; resultChannel: string }) => callback(data);
+  onMcpGetResourceSharingStatus: (callback: (data: { sourceId: string; workspacePath?: string; resultChannel: string }) => void) => {
+    const handler = (_event: any, data: { sourceId: string; workspacePath?: string; resultChannel: string }) => callback(data);
     ipcRenderer.on('mcp:getResourceSharingStatus', handler);
     return () => ipcRenderer.removeListener('mcp:getResourceSharingStatus', handler);
   },
@@ -932,8 +929,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Project Migration (move/rename)
   projectMigration: {
     canMove: (oldPath: string) => ipcRenderer.invoke('project:can-move', oldPath) as Promise<{ canMove: boolean; reason?: string }>,
-    move: (oldPath: string, newPath: string) => ipcRenderer.invoke('project:move', oldPath, newPath) as Promise<{ success: boolean; error?: string; newPath?: string }>,
-    rename: (oldPath: string, newName: string) => ipcRenderer.invoke('project:rename', oldPath, newName) as Promise<{ success: boolean; error?: string; newPath?: string }>,
+    move: (oldPath: string, newPath: string) => ipcRenderer.invoke('project:move', oldPath, newPath) as Promise<{ started: boolean; error?: string }>,
+    getMoveJobs: () => ipcRenderer.invoke('project:move-jobs') as Promise<ProjectMoveJob[]>,
+    onMoveProgress: (callback: (job: ProjectMoveJob) => void) => subscribeToIpcChannel('project:move-progress', callback),
+    rename: (oldPath: string, newName: string) => ipcRenderer.invoke('project:rename', oldPath, newName) as Promise<{ success: boolean; error?: string; newPath?: string; warnings?: string[] }>,
   },
 
 
@@ -1018,7 +1017,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     updateTrackerItemContent: (payload: {
       itemId: string;
       content: any;
-    }) => ipcRenderer.invoke('document-service:tracker-item-update-content', payload) as Promise<{ success: boolean; error?: string }>,
+      expectedBodyVersion?: number;
+    }) => ipcRenderer.invoke('document-service:tracker-item-update-content', payload) as Promise<{ success: boolean; conflict?: boolean; bodyVersion?: number; error?: string }>,
     getTrackerItemContent: (payload: {
       itemId: string;
     }) => ipcRenderer.invoke('document-service:tracker-item-get-content', payload) as Promise<{ success: boolean; content?: any; error?: string }>,
@@ -1103,6 +1103,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     get: (type: string) => ipcRenderer.invoke('tracker-schema:get', type) as Promise<any | null>,
     getRoleField: (type: string, role: string) => ipcRenderer.invoke('tracker-schema:get-role-field', type, role) as Promise<string | null>,
     getFieldByRole: (type: string, role: string) => ipcRenderer.invoke('tracker-schema:get-field-by-role', type, role) as Promise<any | null>,
+    getVocabulary: (workspacePath: string) => ipcRenderer.invoke('tracker-schema:get-vocabulary', workspacePath) as Promise<{ labels: any; predicates: any[] } | null>,
     onChanged: (callback: (schemas: any[]) => void) => {
       const handler = (_event: any, schemas: any[]) => callback(schemas);
       ipcRenderer.on('tracker-schema:changed', handler);
@@ -1120,6 +1121,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
       }>,
     setArchived: (payload: { workspacePath: string; type: string; archived: boolean }) =>
       ipcRenderer.invoke('tracker-lifecycle:set-archived', payload) as Promise<{ success: boolean; error?: string }>,
+    defineType: (payload: { workspacePath: string; schema: Record<string, unknown> }) =>
+      ipcRenderer.invoke('tracker-lifecycle:define-type', payload) as Promise<{
+        success: boolean;
+        type?: string;
+        scope?: 'team' | 'personal';
+        status?: 'created' | 'syncing';
+        error?: string;
+      }>,
   },
 
   // Plaintext recovery copies for collaborative content
@@ -1698,6 +1707,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Open external links
   openExternal: (url: string) => ipcRenderer.invoke('open-external', url),
+  openInBrowser: (url: string) => ipcRenderer.invoke('open-in-browser', url),
   openThirdPartyNotices: () => ipcRenderer.invoke('legal:open-third-party-notices'),
 
   // Image operations
@@ -1849,6 +1859,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Server-managed custody status. `unmigrated` means the organization was
     // never converted and the server refuses its team content.
     getKeyCustodyStatus: (orgId: string) => ipcRenderer.invoke('team:get-key-custody-status', orgId) as Promise<{ success: boolean; mode?: 'server-managed' | 'unmigrated'; dekFingerprint?: string | null; error?: string }>,
+    recovery: (orgId: string, command: import('../shared/teamRecovery').TeamRecoveryCommand, options?: { workspacePath?: string; password?: string }) => ipcRenderer.invoke('team:recovery', orgId, command, options) as Promise<{ success: boolean; overview?: import('../shared/teamRecovery').TeamRecoveryOverview; error?: string }>,
     setProjectIdentity: (orgId: string, workspacePath: string) => ipcRenderer.invoke('team:set-project-identity', orgId, workspacePath),
     clearProjectIdentity: (orgId: string) => ipcRenderer.invoke('team:clear-project-identity', orgId),
   },
@@ -1928,7 +1939,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // projection from the server; project-access grant/revoke/list manage the
   // per-project member set.
   org: {
-    canAccess: (input: { orgId?: string | null; projectId?: string | null; action: 'view' | 'edit' | 'admin' }) =>
+    canAccess: (input: { orgId?: string | null; projectId?: string | null; action: 'view' | 'comment' | 'edit' | 'admin' }) =>
       ipcRenderer.invoke('org:can-access', input),
     syncProjection: () => ipcRenderer.invoke('org:sync-projection'),
     grantProjectAccess: (orgId: string, projectId: string, userId: string, projectRole: string) =>

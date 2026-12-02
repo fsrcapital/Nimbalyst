@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Tests for the WorkspaceEventBus circuit breaker teardown (issue #629).
  *
@@ -135,6 +136,7 @@ vi.mock('ignore', () => {
 
 import { subscribe, unsubscribe, resetBus, getBusEntryCount } from '../WorkspaceEventBus';
 import type { WorkspaceEventListener } from '../WorkspaceEventBus';
+import { logger } from '../../utils/logger';
 
 // Mirrors the private constant in WorkspaceEventBus. The breaker trips when the
 // oldest entry in the ring buffer (size THRESHOLD) is still within the window,
@@ -209,6 +211,57 @@ describe('WorkspaceEventBus circuit breaker teardown (#629)', () => {
     // The close must be deferred — calling it synchronously from inside the
     // FSEvents delivery callback is what crashes Electron.
     expect(close).not.toHaveBeenCalled();
+  });
+
+  it('logs routine watcher startup at debug, but keeps failures and recovery visible', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.mocked(logger.main.info).mockClear();
+    vi.mocked(logger.main.warn).mockClear();
+    await subscribe(WORKSPACE, 'logging', createListener());
+    expect(logger.main.info).not.toHaveBeenCalled();
+    expect(logger.main.warn).not.toHaveBeenCalled();
+
+    fireBurst(CIRCUIT_BREAKER_THRESHOLD + 130);
+    expect(logger.main.warn).toHaveBeenCalledWith(
+      '[WorkspaceEventBus] Watcher health:',
+      expect.objectContaining({ state: 'recovering', workspacePath: WORKSPACE }),
+    );
+    await flushImmediate();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logger.main.info).toHaveBeenCalledWith(
+      '[WorkspaceEventBus] Watcher health:',
+      expect.objectContaining({ state: 'watching', workspacePath: WORKSPACE }),
+    );
+  });
+
+  it('names the watch limit once per run of ENOSPC failures', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    mockGitignoreReadFileSync.mockImplementation((file: string) => {
+      if (file === '/proc/sys/fs/inotify/max_user_watches') return '524288\n';
+      throw new Error('no .gitignore');
+    });
+    vi.mocked(logger.main.warn).mockClear();
+    await subscribe(WORKSPACE, 'limit', createListener());
+    // The fs.watch mock stands in for chokidar here; only the platform check reads Linux.
+    const failLatest = (code: string) => {
+      const handle = mockFsWatch.mock.results[mockFsWatch.mock.results.length - 1].value;
+      const onError = handle.on.mock.calls.find(([event]: [string]) => event === 'error')[1];
+      Object.defineProperty(process, 'platform', { value: 'linux', writable: true });
+      try { onError(Object.assign(new Error(code), { code })); }
+      finally { Object.defineProperty(process, 'platform', { value: 'darwin', writable: true }); }
+    };
+    const limitWarnings = () => vi.mocked(logger.main.warn).mock.calls
+      .filter(([message]) => String(message).includes('watch limit'));
+
+    failLatest('ENOSPC');
+    expect(limitWarnings()).toEqual([[
+      `[WorkspaceEventBus] inotify watch limit (524288) reached for ${WORKSPACE}; add large folders to .gitignore or raise fs.inotify.max_user_watches. Next retry in 60s.`,
+    ]]);
+    await flushImmediate();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFsWatch).toHaveBeenCalledTimes(2);
+    failLatest('ENOSPC');
+    expect(limitWarnings()).toHaveLength(1);
   });
 
   it('recovers delivery to the original subscriber after a storm (#1499)', async () => {

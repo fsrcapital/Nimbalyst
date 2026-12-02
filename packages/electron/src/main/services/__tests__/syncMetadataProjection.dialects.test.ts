@@ -8,7 +8,7 @@ import { buildSyncedMetadataProjectionSql } from '../PGLiteSessionStore';
 import { translateSql } from '../../database/sqlite/dialectTranslator';
 
 /**
- * `getAllSessionsForSync` projects the seven consumed metadata keys in SQL so a
+ * `getAllSessionsForSync` projects the consumed metadata keys in SQL so a
  * full metadata blob never crosses the database boundary for every session in
  * the account. One SQL string has to work on both live backends, and the two
  * disagree about JSON in exactly the way that would corrupt it silently:
@@ -22,6 +22,10 @@ const FULL_METADATA = {
   tokenUsage: { totalTokens: 1234, contextWindow: 200_000 },
   phase: 'implementing',
   tags: ['sync', 'ios'],
+  myNotes: 'Keep this in view',
+  nextAction: 'Review changes',
+  waitingOn: 'Reviewer',
+  attentionReasons: ['user-input'],
   draftInput: '',
   draftUpdatedAt: 99,
   // Not consumed by the wire; this is the weight the projection exists to drop.
@@ -35,6 +39,10 @@ const CONSUMED_KEYS = [
   'tokenUsage',
   'phase',
   'tags',
+  'myNotes',
+  'nextAction',
+  'waitingOn',
+  'attentionReasons',
   'draftInput',
   'draftUpdatedAt',
 ];
@@ -70,6 +78,7 @@ describe('synced metadata projection runs on both live backends', () => {
     expect(Object.keys(full.metadata).sort()).toEqual([...CONSUMED_KEYS].sort());
     expect(full.metadata.tokenUsage).toEqual({ totalTokens: 1234, contextWindow: 200_000 });
     expect(full.metadata.tags).toEqual(['sync', 'ios']);
+    expect(full.metadata.attentionReasons).toEqual(['user-input']);
     // Explicit clear must survive as "", not collapse to null/absent.
     expect(full.metadata.draftInput).toBe('');
     expect(full.metadata.transcriptSummary).toBeUndefined();
@@ -103,6 +112,7 @@ describe('synced metadata projection runs on both live backends', () => {
       // string instead of an object.
       expect(full.tokenUsage).toEqual({ totalTokens: 1234, contextWindow: 200_000 });
       expect(full.tags).toEqual(['sync', 'ios']);
+      expect(full.attentionReasons).toEqual(['user-input']);
       expect(full.draftInput).toBe('');
       expect(full.transcriptSummary).toBeUndefined();
 

@@ -16,19 +16,21 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const createdRows: Array<{ content: string }> = [];
-vi.mock('@nimbalyst/runtime', () => ({
+vi.mock('@nimbalyst/runtime/storage/repositories/AgentMessagesRepository', () => ({
   AgentMessagesRepository: {
     create: vi.fn(async (row: { content: string }) => {
       createdRows.push(row);
       return undefined;
     }),
   },
+}));
+vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({
   AISessionsRepository: { get: vi.fn(async () => ({ provider: 'claude-code' })) },
 }));
 
 import {
   hasTerminalizedAskUserQuestion,
-  persistAskUserQuestionTerminalResult,
+  persistInteractivePromptTerminalResult,
   clearTerminalizedAskUserQuestions,
 } from '../askUserQuestionFallbackResolution';
 
@@ -51,7 +53,7 @@ describe('AskUserQuestion fallback terminal result', () => {
 
     expect(hasTerminalizedAskUserQuestion(sessionId, questionId)).toBe(false);
 
-    await persistAskUserQuestionTerminalResult({
+    await persistInteractivePromptTerminalResult({
       sessionId,
       questionId,
       answers: { 'Which framework?': 'React' },
@@ -75,7 +77,7 @@ describe('AskUserQuestion fallback terminal result', () => {
     const questionId = 'toolu_q2';
     clearTerminalizedAskUserQuestions(sessionId);
 
-    await persistAskUserQuestionTerminalResult({
+    await persistInteractivePromptTerminalResult({
       sessionId,
       questionId,
       answers: {},

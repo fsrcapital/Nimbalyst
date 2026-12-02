@@ -93,7 +93,7 @@ it("migrates global, dynamic, and project keys, retains ordinary settings, and s
   );
   expect(
     fs.statSync(path.join(dir, "provider-credentials/vault.bin")).mode & 0o777
-  ).toBe(0o600);
+  ).toBe(process.platform === "win32" ? 0o666 : 0o600);
 });
 
 it("pauses keys without destroying legacy data when storage is unavailable, then retries", () => {
@@ -109,7 +109,7 @@ it("pauses keys without destroying legacy data when storage is unavailable, then
       .includes("dummy-pending-secret")
   ).toBe(true);
   expect(fs.statSync(path.join(dir, "ai-settings.json")).mode & 0o777).toBe(
-    0o600
+    process.platform === "win32" ? 0o666 : 0o600
   );
   available = true;
   expect(vault().get("openai")).toBe("dummy-pending-secret");
@@ -187,7 +187,7 @@ it("leaves a symlinked vault directory untouched and retains keys if source clea
   try {
     fs.writeFileSync(path.join(external, "vault.bin"), "untouched");
     fs.chmodSync(path.join(external, "vault.bin"), 0o666);
-    fs.symlinkSync(external, path.join(dir, "provider-credentials"));
+    fs.symlinkSync(external, path.join(dir, "provider-credentials"), process.platform === "win32" ? "junction" : "dir");
     expect(vault().snapshot().state).toBe("unreadable");
     expect(fs.statSync(path.join(external, "vault.bin")).mode & 0o777).toBe(
       0o666

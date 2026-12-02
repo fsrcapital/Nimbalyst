@@ -40,6 +40,7 @@ export type ClientMessage =
   | VoiceToolRequestMessage
   | VoiceToolResponseMessage
   | SessionControlCommandMessage
+  | SessionContextUpdateMessage
   | RegisterPushTokenMessage
   | UnregisterPushTokenMessage
   | RegisterLiveActivityTokenMessage
@@ -274,6 +275,27 @@ export interface SessionControlMessage {
   sentByDeviceId?: string;
   /** Deliver to this device only. Absent preserves legacy broadcast routing. */
   targetDeviceId?: string;
+}
+
+/**
+ * A session's live context-window usage, relayed to the user's other devices
+ * and never stored. Every assistant step changes it; persisting each value
+ * cost an index row rewrite plus a replication journal entry. The stored
+ * index row still gets the last value at the turn boundary.
+ *
+ * `encryptedContext` decrypts to client-metadata JSON holding only
+ * `currentContext: { tokens, contextWindow }`. `at` orders updates.
+ */
+export interface LiveSessionContext {
+  sessionId: string;
+  encryptedContext: string;
+  contextIv: string;
+  at: number;
+}
+
+export interface SessionContextUpdateMessage {
+  type: 'sessionContextUpdate';
+  update: LiveSessionContext;
 }
 
 /** Register a push notification token for this device */
@@ -537,6 +559,7 @@ export type ServerMessage =
   | VoiceToolRequestBroadcastMessage
   | VoiceToolResponseBroadcastMessage
   | SessionControlBroadcastMessage
+  | SessionContextBroadcastMessage
   | SettingsSyncBroadcastMessage
   | ReadReceiptSyncBroadcastMessage
   | TrackerPersonalStateSyncBroadcastMessage
@@ -681,6 +704,13 @@ export interface CreateWorktreeResponseBroadcastMessage {
 export interface SessionControlBroadcastMessage {
   type: 'sessionControlBroadcast';
   message: SessionControlMessage;
+  fromConnectionId?: string;
+}
+
+/** Relay of a `sessionContextUpdate` to the user's other devices. */
+export interface SessionContextBroadcastMessage {
+  type: 'sessionContextBroadcast';
+  update: LiveSessionContext;
   fromConnectionId?: string;
 }
 
@@ -879,8 +909,8 @@ export interface SessionIndexEntry {
   queuedPromptCount?: number;
   /** Omitted preserves the stored preview; an empty array clears it. */
   encryptedQueuedPrompts?: IndexEncryptedQueuedPrompt[];
-  /** Parent session ID for workstream/worktree hierarchy (plaintext UUID) */
-  parentSessionId?: string;
+  /** Parent session ID (plaintext UUID); omitted preserves, null clears. */
+  parentSessionId?: string | null;
   /** Structural type: 'session' (normal), 'workstream' (parent container), 'blitz' (quick task) */
   sessionType?: string;
   /** Worktree ID for git worktree association (plaintext UUID) */
@@ -889,8 +919,8 @@ export interface SessionIndexEntry {
   hostDeviceId?: string;
   /** Agent role marker (e.g. 'meta-agent', 'standard'). Plaintext - drives mobile meta-agent grouping. */
   agentRole?: string;
-  /** Meta-agent parent session ID for spawned children (plaintext UUID). Drives mobile meta-agent grouping. */
-  createdBySessionId?: string;
+  /** Manager session ID (plaintext UUID); omitted preserves, null clears. */
+  createdBySessionId?: string | null;
   /** Whether the session is archived */
   isArchived?: boolean;
   /** Whether the session is pinned */

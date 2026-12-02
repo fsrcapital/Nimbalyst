@@ -25,12 +25,14 @@ vi.mock('../../../store', () => ({
   sessionWakeupAtom: () => ({}),
   sessionLastActivityAtom: () => ({}),
 }));
-vi.mock('../../../store/atoms/sessions', () => ({ convertToWorkstreamAtom: () => ({}) }));
+vi.mock('../../../store/atoms/sessions', () => ({ pendingSessionRenameAtom: {}, createWorkstreamAtom: {} }));
 vi.mock('../../../store/atoms/teamInbox', () => ({ sessionAgentWakePendingAtom: () => ({}) }));
 vi.mock('../SessionContextMenu', () => ({ SessionContextMenu: () => null }));
+vi.mock('../SessionContextUsageBar', () => ({ SessionContextUsageBar: () => null }));
 vi.mock('../SessionWorkflowPopover', () => ({ SessionWorkflowPopover: () => null }));
 
 import { SessionListItem } from '../SessionListItem';
+import { SessionRelativeTime } from '../SessionRelativeTime';
 
 const baseProps = {
   id: 's1',
@@ -63,5 +65,23 @@ describe('SessionListItem - relative time keeps ticking on an idle session (#120
       vi.advanceTimersByTime(60_000);
     });
     expect(label()).toBe('1 min ago');
+  });
+
+  // Workstream, blitz, and meta-agent child rows render their label through
+  // SessionRelativeTime rather than SessionListItem, so they need the same tick.
+  it('SessionRelativeTime advances without new activity', () => {
+    vi.useFakeTimers();
+    const base = 1_700_000_000_000;
+    vi.setSystemTime(base);
+
+    const { container } = render(
+      <SessionRelativeTime sessionId="s1" fallbackTimestamp={base - 30_000} />,
+    );
+    expect(container.textContent).toBe('Just now');
+
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(container.textContent).toBe('1 min ago');
   });
 });

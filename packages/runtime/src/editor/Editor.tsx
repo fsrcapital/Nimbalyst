@@ -9,14 +9,12 @@
 import type { JSX } from 'react';
 import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 
-import { ClickableLinkPlugin } from '@lexical/react/LexicalClickableLinkPlugin';
 import { useLexicalComposerContext } from '@lexical/react/LexicalComposerContext';
 import { LexicalErrorBoundary } from '@lexical/react/LexicalErrorBoundary';
 import { HashtagPlugin } from '@lexical/react/LexicalHashtagPlugin';
 import { PlainTextPlugin } from '@lexical/react/LexicalPlainTextPlugin';
 import { RichTextPlugin } from '@lexical/react/LexicalRichTextPlugin';
 import { TablePlugin } from '@lexical/react/LexicalTablePlugin';
-import { useLexicalEditable } from '@lexical/react/useLexicalEditable';
 import { CAN_USE_DOM } from '@lexical/utils';
 import type { LexicalEditor } from 'lexical';
 
@@ -36,19 +34,21 @@ import { getImagePluginCallbacks, setImagePluginCallbacks } from './plugins/Imag
 import { KanbanBoardPlugin } from './plugins/KanbanBoardPlugin';
 import MarkdownShortcutPlugin from './plugins/MarkdownShortcutPlugin';
 import ShortcutsPlugin from './plugins/ShortcutsPlugin';
-import SpeechToTextPlugin from './plugins/SpeechToTextPlugin';
 import TableCellActionMenuPlugin from './plugins/TableActionMenuPlugin';
+import TableCardLayoutPlugin from './plugins/TableCardLayoutPlugin';
 import TableCellResizer from './plugins/TableCellResizer';
 import TableHoverActionsPlugin from './plugins/TableHoverActionsPlugin';
 import ToolbarPlugin from './plugins/ToolbarPlugin';
 import TreeViewPlugin from './plugins/TreeViewPlugin';
 import CommentsPlugin from './plugins/CommentPlugin';
 import { getCommentToolbarActions } from './plugins/CommentPlugin/toolbarAction';
-import { canAuthorComments } from './commenting/capabilities';
+import { canAuthorComments, canEditCommentedBody, isCommentOnly } from './commenting/capabilities';
 import type { CommentsConfig } from './commenting/types';
 import type { FloatingTextToolbarAction } from './plugins/FloatingTextFormatToolbarPlugin/types';
 import { SelectionAlwaysOnDisplay } from './plugins/SelectionAlwaysOnDisplayPlugin';
 import ListEnterFormatClearPlugin from './plugins/ListEnterFormatClearPlugin';
+import PageMarkEditorPlugin, { getPageMarkToolbarActions } from './plugins/PageMarkPlugin/PageMarkEditorPlugin';
+import { CitationSourcesLine } from './plugins/CitationPlugin/CitationSourcesLine';
 import ContentEditable from './ui/ContentEditable';
 import { AnchorProvider } from './context/AnchorContext';
 import { useRuntimeSettings } from './context/RuntimeSettingsContext';
@@ -80,9 +80,10 @@ export function useCommentToolbarActions(
   editor: Pick<LexicalEditor, 'dispatchCommand'>,
 ): FloatingTextToolbarAction[] {
   const canComment = canAuthorComments(comments);
+  const commentOnly = isCommentOnly(comments);
   return useMemo(
     () => getCommentToolbarActions(comments, editor),
-    [comments, editor, canComment],
+    [comments, editor, canComment, commentOnly],
   );
 }
 
@@ -107,7 +108,6 @@ export default function Editor({ config = DEFAULT_EDITOR_CONFIG }: EditorProps):
     forceFloatingToolbar = false,
   } = config;
 
-  const isEditable = useLexicalEditable();
   const placeholder = isRichText ? 'Enter some rich text...' : 'Enter some plain text...';
 
   const [floatingAnchorElem, setFloatingAnchorElem] = useState<HTMLDivElement | null>(null);
@@ -229,7 +229,11 @@ export default function Editor({ config = DEFAULT_EDITOR_CONFIG }: EditorProps):
   // AIChatIntegrationPlugin, TrackerPlugin, etc.). Each is registered via
   // `registerExtensionEditorComponent` at app startup.
   const extensionEditorComponents = useExtensionEditorComponents();
-  const floatingTextToolbarActions = useCommentToolbarActions(config.comments, editor);
+  const commentToolbarActions = useCommentToolbarActions(config.comments, editor);
+  const floatingTextToolbarActions = useMemo(
+    () => [...commentToolbarActions, ...getPageMarkToolbarActions(editor)],
+    [commentToolbarActions, editor],
+  );
 
   return (
     <>
@@ -262,7 +266,6 @@ export default function Editor({ config = DEFAULT_EDITOR_CONFIG }: EditorProps):
         <EmojiPickerPlugin />
         <AutoEmbedPlugin />
         <HashtagPlugin />
-        <SpeechToTextPlugin />
 
         {isRichText ? (
           <>
@@ -270,7 +273,12 @@ export default function Editor({ config = DEFAULT_EDITOR_CONFIG }: EditorProps):
               <CollaborationPlugin
                 id="main"
                 providerFactory={config.collaboration.providerFactory}
-                shouldBootstrap={config.collaboration.shouldBootstrap}
+                // A body-locked user (commenter) must never seed an empty
+                // document: that is a write to `root`, which the server refuses.
+                shouldBootstrap={
+                  config.collaboration.shouldBootstrap &&
+                  canEditCommentedBody(config.comments)
+                }
                 username={config.collaboration.username}
                 cursorColor={config.collaboration.cursorColor}
                 cursorsContainerRef={cursorsContainerRef}
@@ -283,6 +291,7 @@ export default function Editor({ config = DEFAULT_EDITOR_CONFIG }: EditorProps):
                   {config.documentHeader}
                   <div className="editor">
                     <ContentEditable placeholder={placeholder} />
+                    {config.showCitationSourcesLine !== false && <CitationSourcesLine />}
                     {config.collaboration && (
                       <div
                         ref={cursorsContainerRef as React.RefObject<HTMLDivElement>}
@@ -296,6 +305,7 @@ export default function Editor({ config = DEFAULT_EDITOR_CONFIG }: EditorProps):
             />
             <MarkdownShortcutPlugin />
             <ListEnterFormatClearPlugin />
+            <PageMarkEditorPlugin />
             {isCodeHighlighted && (
               <Suspense fallback={null}>
                 <CodeHighlightPlugin />
@@ -304,10 +314,15 @@ export default function Editor({ config = DEFAULT_EDITOR_CONFIG }: EditorProps):
             <TablePlugin
               hasCellMerge={false}
               hasCellBackgroundColor={false}
-              hasHorizontalScroll={false}
+              hasHorizontalScroll={true}
             />
+            <TableCardLayoutPlugin />
             <TableCellResizer />
-            <ClickableLinkPlugin disabled={isEditable} />
+            {/* Owns link clicks too: a click opens the link, editing lives in its hover card. */}
+            <FloatingLinkEditorPlugin
+              isLinkEditMode={isLinkEditMode}
+              setIsLinkEditMode={setIsLinkEditMode}
+            />
             <KanbanBoardPlugin />
 
             {/*
@@ -325,14 +340,7 @@ export default function Editor({ config = DEFAULT_EDITOR_CONFIG }: EditorProps):
             </AnchorProvider>
 
             {floatingAnchorElem && (
-              <>
-                <FloatingLinkEditorPlugin
-                  anchorElem={floatingAnchorElem}
-                  isLinkEditMode={isLinkEditMode}
-                  setIsLinkEditMode={setIsLinkEditMode}
-                />
-                <TableCellActionMenuPlugin anchorElem={floatingAnchorElem} cellMerge={true} />
-              </>
+              <TableCellActionMenuPlugin anchorElem={floatingAnchorElem} cellMerge={true} />
             )}
             {floatingAnchorElem && (forceFloatingToolbar || !isSmallWidthViewport) && (
               <>

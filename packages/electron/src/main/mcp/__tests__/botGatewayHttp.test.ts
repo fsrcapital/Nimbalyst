@@ -34,6 +34,8 @@ describe('bot HTTP conversation', () => {
     expect(await request('/sessions/create', task)).toMatchObject({ status: 200, body: { sessionId: 'task-session' } });
     expect(await request('/sessions/create', task)).toMatchObject({ status: 200 });
     expect(createSession).toHaveBeenCalledTimes(1);
+    expect(await request('/sessions/task-session/result?workspacePath=%2Fproject')).toMatchObject({ status: 200, body: { lastResponse: 'Done' } });
+    expect((await request('/sessions/task-session/result?workspacePath=%2Fforeign')).status).toBe(403);
     pending = { promptId: 'q1', promptType: 'ask_user_question_request', questions: [{ question: 'Which branch?' }] };
     expect(await request('/sessions/task-session/events', { workspacePath: '/project' })).toMatchObject({ status: 200, body: { changed: true, transcript: { pendingPrompt: { promptId: 'q1' } } } });
     expect(await request('/prompts/respond', { workspacePath: '/project', sessionId: 'task-session', promptId: 'q1', promptType: 'ask_user_question_request', response: { answers: { Branch: 'main' } } })).toMatchObject({ status: 200 });

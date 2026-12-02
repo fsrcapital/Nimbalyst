@@ -46,6 +46,7 @@ export { AskUserQuestionWidget } from './AskUserQuestionWidget';
 export { RequestUserInputWidget } from './RequestUserInputWidget';
 export { FeedbackRequestComposeWidget } from './feedback/FeedbackRequestComposeWidget';
 export { VisualDisplayWidget } from './VisualDisplayWidget';
+export { CodexImageGenerationWidget } from './CodexImageGenerationWidget';
 export { BashWidget } from './BashWidget';
 export { GitCommitConfirmationWidget } from './GitCommitConfirmationWidget';
 export { ExitPlanModeWidget } from './ExitPlanModeWidget';
@@ -55,6 +56,7 @@ export { SuperProgressSnapshotWidget } from './SuperProgressSnapshotWidget';
 export { SuperLoopProgressWidget } from './SuperLoopProgressWidget';
 export { UpdateSessionMetaWidget } from './UpdateSessionMetaWidget';
 export { TrackerToolWidget } from './TrackerToolWidget';
+export { PageUpdateWidget } from './PageUpdateWidget';
 export { CrossSessionToolWidget } from './CrossSessionToolWidget';
 export { MemoryToolWidget } from './MemoryToolWidget';
 export { ToolWidgetErrorBoundary } from './ToolWidgetErrorBoundary';
@@ -83,6 +85,11 @@ export interface CustomToolWidgetProps {
   readFile?: (filePath: string) => Promise<{ success: boolean; content?: string; error?: string }>;
   /** Resolve history-derived file changes after explicit user disclosure. */
   loadToolCallDiffs?: () => Promise<ToolCallDiffLoadResult>;
+  /**
+   * Question tools only: the user sent a new message instead of answering, so
+   * the question is closed even if no terminal result was written for it.
+   */
+  superseded?: boolean;
   // Note: Interactive widgets read their host from interactiveWidgetHostAtom(sessionId)
   // No host prop needed - avoids prop drilling through the component tree
 }
@@ -106,6 +113,7 @@ import { AskUserQuestionWidget } from './AskUserQuestionWidget';
 import { RequestUserInputWidget } from './RequestUserInputWidget';
 import { FeedbackRequestComposeWidget } from './feedback/FeedbackRequestComposeWidget';
 import { VisualDisplayWidget } from './VisualDisplayWidget';
+import { CodexImageGenerationWidget } from './CodexImageGenerationWidget';
 import { BashWidget } from './BashWidget';
 import { GitCommitConfirmationWidget } from './GitCommitConfirmationWidget';
 import { ExitPlanModeWidget } from './ExitPlanModeWidget';
@@ -114,8 +122,10 @@ import { SuperProgressSnapshotWidget } from './SuperProgressSnapshotWidget';
 import { SuperLoopProgressWidget } from './SuperLoopProgressWidget';
 import { UpdateSessionMetaWidget } from './UpdateSessionMetaWidget';
 import { TrackerToolWidget } from './TrackerToolWidget';
+import { PageUpdateWidget } from './PageUpdateWidget';
 import { MemoryToolWidget } from './MemoryToolWidget';
 import { CrossSessionToolWidget } from './CrossSessionToolWidget';
+import { RunToolWidget } from './RunToolWidget';
 
 import {
   getTranscriptToolWidget,
@@ -170,6 +180,9 @@ const BUILT_IN_TOOL_WIDGETS: CustomToolWidgetRegistry = {
   // Display to user tool - renders charts and image galleries inline in the transcript
   'display_to_user': VisualDisplayWidget,
 
+  // Codex built-in image generation - shows the saved PNG, not the base64 result
+  'imageGeneration': CodexImageGenerationWidget,
+
   // Bash tool - terminal-style display for shell commands
   'Bash': BashWidget,
   'command_execution': BashWidget,
@@ -206,6 +219,9 @@ const BUILT_IN_TOOL_WIDGETS: CustomToolWidgetRegistry = {
   'tracker_link_session': TrackerToolWidget,
   'tracker_link_file': TrackerToolWidget,
 
+  // An agent edit to a page: one "Updated <page>" line that opens the page.
+  'applyCollabDocEdit': PageUpdateWidget,
+
   // nimbalyst-memory MCP tools - recall/search show the query + returned
   // source documents (title + snippet) instead of a raw JSON blob. Both the
   // bare engine tool names and the `memory_`-prefixed variants used by the
@@ -225,6 +241,12 @@ const BUILT_IN_TOOL_WIDGETS: CustomToolWidgetRegistry = {
   'get_session_result': CrossSessionToolWidget,
   'list_queued_prompts': CrossSessionToolWidget,
   'list_spawned_sessions': CrossSessionToolWidget,
+
+  // Run Manager (built-in extension) - one line with the target, its status
+  // transition and a link to its log tab.
+  'run_start': RunToolWidget,
+  'run_stop': RunToolWidget,
+  'run_restart': RunToolWidget,
 };
 
 // Identifier used when the host registers built-in widgets to the runtime

@@ -1,3 +1,4 @@
+import type { LiveSessionContext } from '@nimbalyst/collab-protocol';
 /**
  * CollabV3 wire types.
  *
@@ -152,7 +153,7 @@ export interface SessionIndexEntry {
   /** Structural type: 'session' | 'workstream' | 'blitz' */
   sessionType?: string;
   /** Parent session ID for workstream/worktree hierarchy (plaintext UUID) */
-  parentSessionId?: string;
+  parentSessionId?: string | null;
   /** Worktree ID for git worktree association (plaintext UUID) */
   worktreeId?: string;
   /** Stable device ID of the host that owns this session. */
@@ -160,7 +161,7 @@ export interface SessionIndexEntry {
   /** Agent role marker (e.g. 'meta-agent', 'standard'). Plaintext - drives mobile meta-agent grouping. */
   agentRole?: string;
   /** Meta-agent parent session ID for spawned children (plaintext UUID). Drives mobile meta-agent grouping. */
-  createdBySessionId?: string;
+  createdBySessionId?: string | null;
   /** Whether the session is archived */
   isArchived?: boolean;
   /** Whether the session is pinned */
@@ -307,6 +308,7 @@ export type ClientMessage =
   | { type: 'voiceToolRequest'; request: EncryptedVoiceToolRequest }
   | { type: 'voiceToolResponse'; response: EncryptedVoiceToolResponse }
   | { type: 'sessionControl'; message: { sessionId: string; messageType: string; payload?: Record<string, unknown>; timestamp: number; sentBy: 'desktop' | 'mobile'; sentByDeviceId?: string; targetDeviceId?: string } }
+  | { type: 'sessionContextUpdate'; update: LiveSessionContext }
   | {
       type: 'requestMobilePush';
       sessionId: string;
@@ -442,6 +444,7 @@ export type ServerMessage =
   | { type: 'voiceToolRequestBroadcast'; request: EncryptedVoiceToolRequest; fromConnectionId?: string }
   | { type: 'voiceToolResponseBroadcast'; response: EncryptedVoiceToolResponse; fromConnectionId?: string }
   | { type: 'sessionControlBroadcast'; message: { sessionId: string; messageType: string; payload?: Record<string, unknown>; timestamp: number; sentBy: 'desktop' | 'mobile'; sentByDeviceId?: string; targetDeviceId?: string }; fromConnectionId?: string }
+  | { type: 'sessionContextBroadcast'; update: LiveSessionContext; fromConnectionId?: string }
   | { type: 'settingsSyncBroadcast'; settings: EncryptedSettingsPayload; fromConnectionId?: string }
   | { type: 'readReceiptBroadcast'; receipt: EncryptedReadReceiptPayload; fromConnectionId?: string }
   | { type: 'trackerPersonalStateBroadcast'; state: EncryptedTrackerPersonalStatePayload; fromConnectionId?: string }
@@ -480,4 +483,11 @@ export interface ClientMetadata {
   draftUpdatedAt?: number;
   /** Marker that the title was AI-chosen; prevents repeated rename attempts. */
   hasBeenNamed?: boolean;
+  /**
+   * True when the desktop lists this session but withholds its transcript rows
+   * because the session's project is not enabled in Settings > Sync. Phones
+   * show a "not synced" state instead of an empty transcript (NIM-7545).
+   * Absent or false means the transcript syncs normally.
+   */
+  transcriptSyncDisabled?: boolean;
 }

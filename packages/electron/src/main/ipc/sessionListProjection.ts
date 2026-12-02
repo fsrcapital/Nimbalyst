@@ -47,6 +47,7 @@ export function projectSessionList(
       worktreeId: entry.worktreeId, // Include worktreeId from repository
       parentSessionId: entry.parentSessionId || null, // Hierarchical workstream support
       childCount: entry.childCount || 0, // Number of child sessions
+      descendantCount: entry.descendantCount || 0,
       uncommittedCount, // Number of uncommitted files
       hasUnread: entry.hasUnread || false, // Unread state from metadata
       hasPendingInteractivePrompt:
@@ -55,11 +56,13 @@ export function projectSessionList(
       branchedFromSessionId: entry.branchedFromSessionId,
       branchPointMessageId: entry.branchPointMessageId,
       branchedAt: entry.branchedAt,
+      ...(entry.userWorkstream === true && { userWorkstream: true }),
       // Kanban board phase and tags
       phase: (entry as any).phase || undefined,
       tags: (entry as any).tags || undefined,
       // Linked tracker item IDs
       linkedTrackerItemIds: (entry as any).linkedTrackerItemIds || undefined,
+      contextUsage: entry.contextUsage,
       myNotes: entry.myNotes,
       nextAction: entry.nextAction,
       waitingOn: entry.waitingOn,

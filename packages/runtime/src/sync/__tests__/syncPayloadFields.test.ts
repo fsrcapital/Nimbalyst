@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { buildSyncPayload } from '../SyncedSessionStore';
-import { buildClientMetadataFromRawForTest } from '../CollabV3Sync';
+import { buildClientMetadataFromRaw } from '../sessionClientMetadata';
 import { SYNC_RELEVANT_FIELDS } from '../syncableMetadata';
 
 /**
@@ -58,7 +58,7 @@ describe('SYNC_RELEVANT_FIELDS.metadataKeys', () => {
   });
 
   it('maps workflow fields into the encrypted client-metadata payload for bulk sync', () => {
-    expect(buildClientMetadataFromRawForTest({
+    expect(buildClientMetadataFromRaw({
       myNotes: '',
       nextAction: 'Review the desktop fields',
       waitingOn: 'CI',

@@ -64,7 +64,7 @@ vi.mock('../../../utils/privateSettingsStore', () => ({ default: class {
   onDidChange() { return () => {}; }
   onDidAnyChange() { return () => {}; }
 } }));
-vi.mock('../../../window/WindowManager', () => ({ getWindowId: () => undefined }));
+vi.mock('../../../window/WindowManager', () => ({ getWindowId: () => undefined, findWindowByWorkspace: vi.fn() }));
 vi.mock('../../TerminalSessionManager', () => ({ getTerminalSessionManager: () => undefined }));
 vi.mock('../../../mcp/tools/backendToolHandler', () => ({ handleBackendTool: () => undefined }));
 vi.mock('../../SyncManager', () => ({ getSyncProvider: () => ({ pushChange }) }));
@@ -83,6 +83,10 @@ import { registerModelHandlers } from '../ipc/registerModelHandlers';
 import { registerProjectSettingsHandlers } from '../ipc/registerProjectSettingsHandlers';
 import { registerExtensionChatHandlers } from '../ipc/registerExtensionChatHandlers';
 import type { AIServiceContext } from '../ipc/AIServiceContext';
+import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
+import * as stores from '../../RepositoryManager';
+import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
+import { SessionProcessingGuard } from '../queuedPromptDispatcher';
 import { AIService } from '../AIService';
 import { logger } from '../../../utils/logger';
 import { resetPushOutcomeWarnings } from '@nimbalyst/runtime/sync/pushOutcome';
@@ -107,6 +111,7 @@ const EXPECTED_CHANNELS: Record<string, string[]> = {
   registerSessionHandlers: [
     'ai:remoteWorkspaceContext',
     'ai:remoteHosts',
+    'ai:localDeviceName',
     'ai:createRemoteSession',
     'ai:loadRemoteDraft',
     'ai:saveRemoteDraft',
@@ -115,6 +120,7 @@ const EXPECTED_CHANNELS: Record<string, string[]> = {
     'ai:queueRemotePrompt',
     'ai:cancelRemoteSession',
     'ai:createSession',
+    'ai:recordPendingSubmission',
     'ai:sendMessage',
     'ai:getSessions',
     'ai:getSessionList',
@@ -205,12 +211,12 @@ describe('AIService IPC registrars', () => {
     });
   }
 
-  it('registers all 61 channels across the modules, with no duplicates', () => {
+  it('registers all 63 channels across the modules, with no duplicates', () => {
     for (const register of Object.values(REGISTRARS)) {
       register(stubContext);
     }
-    expect(registered).toHaveLength(61);
-    expect(new Set(registered).size).toBe(61);
+    expect(registered).toHaveLength(63);
+    expect(new Set(registered).size).toBe(63);
   });
 });
 
@@ -242,5 +248,46 @@ describe('AIService metadata publication outcomes', () => {
     await service.runAutoContextCommand({ id: 's1', provider: 'claude-code' }, '/ws', { sender: { isDestroyed: () => false, send: vi.fn() } });
     expect(pushChange).toHaveBeenCalledTimes(1);
     expect(logger.main.warn).toHaveBeenCalledWith(expect.stringMatching(/s1.*index disconnected/));
+  });
+});
+
+describe('AIService queued instructions', () => {
+  it.each(['archived', 'lookup failure'])('dispatches an instruction after %s without a report timer', async scenario => {
+    const service = Object.create(AIService.prototype);
+    const row = { id: 'instruction', prompt: 'continue work', documentContext: {
+      promptProvenance: { actor: 'agent', messageKind: 'instruction' },
+    } };
+    const queue = {
+      listPending: vi.fn(async () => [row]), claim: vi.fn(async () => row),
+      complete: vi.fn(async () => {}), fail: vi.fn(),
+    };
+    const recipient = vi.mocked(AISessionsRepository.get);
+    if (scenario === 'archived') {
+      recipient.mockResolvedValueOnce({ isArchived: true, provider: 'claude-code' } as NonNullable<Awaited<ReturnType<typeof recipient>>>);
+    } else {
+      recipient.mockRejectedValueOnce(new Error('session lookup unavailable'));
+    }
+    vi.spyOn(stores, 'getQueuedPromptsStore').mockReturnValue(queue as unknown as ReturnType<typeof stores.getQueuedPromptsStore>);
+    vi.spyOn(getSessionStateManager(), 'startSession').mockResolvedValue(undefined);
+    const window = { isDestroyed: () => false, webContents: { send: vi.fn(), mainFrame: {} } };
+    service.sessionsProcessingQueue = new SessionProcessingGuard();
+    service.queueWindowResolver = { resolve: async () => ({ kind: 'window', window, opened: false }) };
+    service.sendMessageHandler = vi.fn(async () => ({ content: 'ok' }));
+    service.continueQueuedPromptChain = vi.fn();
+    service.publishQueueStateToSync = vi.fn();
+    service.hooklessWatcher = { scheduleStop: vi.fn() };
+    vi.spyOn(getSessionStateManager(), 'endSession').mockResolvedValue(undefined);
+    try {
+      const sent = await service.triggerQueuedPromptProcessingForSession('parent', '/ws', 'meta-agent');
+      expect(sent).toBe(true);
+      await vi.waitFor(() => expect(queue.complete).toHaveBeenCalledWith(row.id));
+      expect(service.sendMessageHandler.mock.calls[0][1]).toContain(row.prompt);
+      if (scenario === 'lookup failure') expect(logger.main.warn).toHaveBeenCalledWith(
+        expect.stringContaining('provider lookup failed'), expect.any(Error),
+      );
+    } finally {
+      service.queueDriveService?.dispose();
+      vi.restoreAllMocks();
+    }
   });
 });

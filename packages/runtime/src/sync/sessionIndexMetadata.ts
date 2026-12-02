@@ -38,7 +38,7 @@ export interface CachedSessionIndex {
   /** Structural type: 'session' | 'workstream' | 'blitz' */
   sessionType?: string;
   /** Parent session ID for workstream/worktree hierarchy */
-  parentSessionId?: string;
+  parentSessionId?: string | null;
   /** Worktree ID for git worktree association */
   worktreeId?: string;
   /** Stable device ID of the host that owns this session. */
@@ -46,7 +46,7 @@ export interface CachedSessionIndex {
   /** Agent role marker (e.g. 'meta-agent', 'standard'); drives mobile meta-agent grouping. */
   agentRole?: string;
   /** Meta-agent parent session ID for spawned children; drives mobile meta-agent grouping. */
-  createdBySessionId?: string;
+  createdBySessionId?: string | null;
   isArchived?: boolean;
   isPinned?: boolean;
   branchedFromSessionId?: string;
@@ -90,6 +90,8 @@ export interface CachedSessionIndex {
   draftUpdatedAt?: number;
   /** Marker that the title was AI-chosen; prevents repeated rename attempts. */
   hasBeenNamed?: boolean;
+  /** Listed, but the host withholds the transcript: its project is not enabled for sync (NIM-7545). */
+  transcriptSyncDisabled?: boolean;
 }
 
 /** Merge intent only when its serialized publication starts, never before enqueueing. */
@@ -111,9 +113,9 @@ export function mergeSessionIndexMetadata(
     hostDeviceId: 'hostDeviceId' in meta ? meta.hostDeviceId : cached.hostDeviceId,
     // Meta-agent grouping fields: apply when the update carries them,
     // otherwise preserve the cached value (also held by the `...cached`
-    // spread above). createdBySessionId is normalized null -> undefined.
+    // spread above). Explicit null clears the manager on every device.
     agentRole: 'agentRole' in meta ? meta.agentRole : cached.agentRole,
-    createdBySessionId: 'createdBySessionId' in meta ? (meta.createdBySessionId ?? undefined) : cached.createdBySessionId,
+    createdBySessionId: 'createdBySessionId' in meta ? meta.createdBySessionId : cached.createdBySessionId,
     isArchived: 'isArchived' in meta ? meta.isArchived : cached.isArchived,
     isPinned: 'isPinned' in meta ? (meta as any).isPinned : cached.isPinned,
     lastMessageAt: updatedAt ?? cached.lastMessageAt,
@@ -130,6 +132,10 @@ export function mergeSessionIndexMetadata(
     tags: 'tags' in meta ? (meta as any).tags : cached.tags,
     lastReadAt: 'lastReadAt' in meta ? (meta as any).lastReadAt : cached.lastReadAt,
     draftInput: 'draftInput' in meta ? (meta as any).draftInput : cached.draftInput,
+    myNotes: 'myNotes' in meta ? meta.myNotes : cached.myNotes,
+    nextAction: 'nextAction' in meta ? meta.nextAction : cached.nextAction,
+    waitingOn: 'waitingOn' in meta ? meta.waitingOn : cached.waitingOn,
+    attentionReasons: 'attentionReasons' in meta ? meta.attentionReasons : cached.attentionReasons,
     draftUpdatedAt: 'draftUpdatedAt' in meta ? (meta as any).draftUpdatedAt : cached.draftUpdatedAt,
     hasBeenNamed: 'hasBeenNamed' in meta ? (meta as any).hasBeenNamed : cached.hasBeenNamed,
   };

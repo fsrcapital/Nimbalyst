@@ -4,6 +4,7 @@ export { handleAskUserQuestion } from './askUserQuestionHandler';
 import { BrowserWindow, ipcMain } from "electron";
 import { AgentMessagesRepository } from "@nimbalyst/runtime/storage/repositories/AgentMessagesRepository";
 import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AISessionsRepository";
+import { TranscriptMigrationRepository } from "@nimbalyst/runtime/storage/repositories/TranscriptMigrationRepository";
 import { SessionFilesRepository } from "@nimbalyst/runtime/storage/repositories/SessionFilesRepository";
 import { STRUCTURED_INPUT_FIELD_TYPES } from "@nimbalyst/collab-protocol";
 import { getSessionStateManager } from "@nimbalyst/runtime/ai/server/SessionStateManager";
@@ -25,7 +26,6 @@ import { markToolResultPersisted } from "../../services/ai/claudeCliToolResultSe
 import {
   resolveClaudeCliToolPermission,
   normalizeToolPermissionAnswer,
-  parseToolPermissionResponseRecord,
   type ToolPermissionAnswer,
 } from "../../services/ai/claudeCliToolPermission";
 import {
@@ -37,10 +37,18 @@ import { ClaudeSettingsManager } from "../../services/ClaudeSettingsManager";
 import { getPermissionService } from "../../services/PermissionService";
 import { SessionCommitService } from "../../services/SessionCommitService";
 import { resolveGitCommitProposalTarget } from "../../services/gitCommitProposalTarget";
+import { isGitLockFailure, noCommitNote, readProposalOutcome } from "../../services/commitOutcomeCheck";
+import { COMMIT_TARGET_VERSION } from "../../services/ai/proposalCommitTarget";
+import { cancelCommitProposalOnce, commitProposalIdentity, runCommitProposalOnce } from "../../services/ai/CommitProposalExecution";
+import { beginCommitProposalCall, registerWaitingCommitProposal } from "@nimbalyst/runtime/ai/server/commitProposalInFlight";
+import { findGitCommitProposalResponse, findToolPermissionResponse } from "./promptResponsePoll";
 import { findFreshInteractiveResponse } from "./interactiveResponsePolling";
+import { isInteractivePromptClosed } from "../../services/ai/questionTerminalResultLookup";
 import {
   clearPendingInteractiveWaiter,
   countPendingInteractiveWaiters,
+  getRequestUserInputFallbackResponseChannel,
+  getRequestUserInputResponseChannel,
   notePendingInteractiveWaiter,
   shouldSettleFromSessionFallback,
 } from "./interactivePromptFallback";
@@ -55,6 +63,7 @@ import {
   type InteractivePromptCallExtra,
 } from "./interactivePromptKeepalive";
 import {
+  settleReasonFromResponse,
   shouldTerminalizePrompt,
   type InteractivePromptSettleReason,
 } from "./interactivePromptAbandonment";
@@ -139,7 +148,9 @@ export function getInteractiveToolSchemas(sessionId: string | undefined) {
 
 IMPORTANT: First call get_session_edited_files, cross-reference with git status, and include ALL session-edited files that have uncommitted changes — do not cherry-pick a subset.
 
-Relative paths target the session's checkout (its worktree when linked). workingDirectory is unsupported; use a session in the intended checkout. Absolute paths may also target attached repositories. Files outside these roots are rejected.
+A directory path stages every modified, deleted and untracked non-ignored file under it, like \`git add <dir>\`. The user sees the expanded list. When the user reviews by hand, files under the directory edited only by other sessions arrive unchecked; with auto-commit on, every expanded file is committed. Use excludePaths to leave out specific files or subfolders. An ignored directory, a directory with no changes, a nested repository, or more than 2000 files is rejected.
+
+Relative paths target the session's checkout (its worktree when linked). Absolute paths may also target attached repositories. Files outside these roots are rejected. If the work lives in another worktree of the session's repository (listed by \`git worktree list\`), pass that worktree's absolute path as workingDirectory; all files must be in it.
 
 ONE REPOSITORY PER CALL. A commit cannot span repositories. If the files you are committing live in more than one repository (a workspace can have attached folders that are their own checkouts), call this tool once per repository — each call with only that repository's files and a commit message describing that repository's change. A call whose files span repositories is rejected.
 
@@ -173,7 +184,13 @@ Commit message: type prefix (feat:/fix:/refactor:/docs:/test:/chore:), title sta
               ],
             },
             description:
-              "Array of file paths (strings) or file objects with path and status (added/modified/deleted)",
+              "Array of file or directory paths (strings) or file objects with path and status (added/modified/deleted). A directory expands to the changed, non-ignored files under it.",
+          },
+          excludePaths: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Optional. Literal files or directory prefixes (relative to the session checkout, or absolute) to leave out after directories are expanded. No globs.",
           },
           commitMessage: {
             type: "string",
@@ -184,6 +201,11 @@ Commit message: type prefix (feat:/fix:/refactor:/docs:/test:/chore:), title sta
             type: "string",
             description:
               "Explanation of why these files were selected and why this commit message is appropriate",
+          },
+          workingDirectory: {
+            type: "string",
+            description:
+              "Optional. Absolute path of another worktree of this session's repository (as listed by `git worktree list`) to commit into. Omit to commit in the session checkout.",
           },
           commitMode: {
             type: "string",
@@ -272,14 +294,8 @@ function waitForToolPermissionAnswer(
     pollTimer = setInterval(async () => {
       if (settled) return;
       try {
-        const messages = await AgentMessagesRepository.list(sessionId, { limit: 50 });
-        for (const msg of messages) {
-          const answer = parseToolPermissionResponseRecord(msg.content, requestId);
-          if (answer) {
-            settle(answer, "db-poll");
-            return;
-          }
-        }
+        const answer = await findToolPermissionResponse(sessionId, requestId);
+        if (answer) settle(answer, "db-poll");
       } catch {
         // Database fallback is best-effort; the timeout still fail-closes.
       }
@@ -463,6 +479,24 @@ export async function handleGitCommitProposal(
   request: any,
   extra?: InteractivePromptCallExtra,
 ): Promise<McpToolResult> {
+  // Runs on every exit, including the manual path's late settle and a throw:
+  // a leaked in-flight mark would hold the session's interrupts forever (#1682).
+  const cleanups: Array<() => void> = [];
+  try {
+    return await runGitCommitProposal(args, sessionId, workspacePath, request, extra, cleanups);
+  } finally {
+    for (const cleanup of cleanups) cleanup();
+  }
+}
+
+async function runGitCommitProposal(
+  args: any,
+  sessionId: string | undefined,
+  workspacePath: string | undefined,
+  request: any,
+  extra: InteractivePromptCallExtra | undefined,
+  cleanups: Array<() => void>,
+): Promise<McpToolResult> {
   type FileToStage =
     | string
     | { path: string; status: "added" | "modified" | "deleted" };
@@ -473,6 +507,7 @@ export async function handleGitCommitProposal(
         commitMessage?: string;
         reasoning?: string;
         workingDirectory?: unknown;
+        excludePaths?: unknown;
         commitMode?: "interactive" | "unattended";
         authorization?: string;
       }
@@ -531,12 +566,15 @@ export async function handleGitCommitProposal(
       workspacePath,
       proposalArgs.filesToStage.map(file => typeof file === "string" ? file : file.path),
       proposalArgs.workingDirectory,
+      ...(proposalArgs.excludePaths === undefined ? [] : [{ excludePaths: proposalArgs.excludePaths }]),
     );
     // Persist absolute paths so consumers of the durable proposal do not
     // reinterpret relative files against the parent MCP configuration root.
-    proposalArgs.filesToStage = proposalArgs.filesToStage.map((file, index) =>
-      typeof file === "string" ? target.files[index] : { ...file, path: target.files[index] }
-    );
+    proposalArgs.filesToStage = target.fileDetails
+      ? proposalFilesFromExpansion(proposalArgs.filesToStage, target)
+      : proposalArgs.filesToStage.map((file, index) =>
+          typeof file === "string" ? target.files[index] : { ...file, path: target.files[index] }
+        );
   } catch (error) {
     return {
       content: [{ type: "text", text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
@@ -610,8 +648,20 @@ export async function handleGitCommitProposal(
       .substring(7)}`;
 
   const targetSessionId = sessionId || "unknown";
+  // #1682: meta-agent and teammate interrupts wait while this is set. The
+  // user's own send-now first closes the proposal if it is still waiting on
+  // them (NIM-7642, below), so it waits only for a commit they confirmed.
+  cleanups.push(beginCommitProposalCall(targetSessionId));
 
-  // Decide before publishing: voice must never request approval for an unattended commit.
+  const expansionRecord = target.expansion
+    ? {
+        requestedPaths: target.expansion.requestedPaths,
+        excludePaths: target.expansion.excludePaths,
+        expandedFrom: target.expansion.expandedFrom,
+      }
+    : {};
+  const expansionNote = expansionResultNote(target);
+
 
   // Persist the proposal before any unattended commit so there is a durable
   // record of the selected files, authorization, and requested message.
@@ -650,6 +700,12 @@ export async function handleGitCommitProposal(
               // Resolved here, not sent by the model. The widget reads the tool
               // input, so this is the only place it can reach it.
               repoPath: proposalRepoPath,
+              targetWorktree: target.worktree,
+              // #1890: the host's decision, so the widget never shows the
+              // auto-commit spinner for a proposal waiting on the user.
+              autoApproved: isAutoCommit,
+              // #1955: what the agent asked for and how it expanded, so a reload renders the same widget.
+              ...expansionRecord,
             },
           }),
           hidden: false,
@@ -683,6 +739,11 @@ export async function handleGitCommitProposal(
         // widget names it and renders paths relative to it -- an attached
         // folder's absolute path would otherwise render as a tree from `/`.
         repoPath: proposalRepoPath,
+        // #1756: set only for an explicit sibling worktree; the widget names its branch and path.
+        targetWorktree: target.worktree,
+        // workspacePath above is the validated session checkout; git:commit refuses records without this.
+        commitTargetVersion: COMMIT_TARGET_VERSION,
+        ...expansionRecord,
         timestamp: now.getTime(),
         status: "pending",
       }),
@@ -690,6 +751,20 @@ export async function handleGitCommitProposal(
       createdAt: now,
     });
     proposalPersisted = true;
+
+    // #1890: the agent is blocked on this call, so no stream chunk or turn end
+    // will run the transcript step; the widget would never see the rows above.
+    if (TranscriptMigrationRepository.hasService()) {
+      try {
+        const session = await AISessionsRepository.get(targetSessionId);
+        await TranscriptMigrationRepository.getService().processNewMessages(
+          targetSessionId,
+          session?.provider ?? "claude-code"
+        );
+      } catch (err) {
+        console.warn("[MCP Server] processNewMessages after commit proposal failed:", err);
+      }
+    }
     if (commitWindow) {
       // Include the approval decision and proposal data so voice needs no settings/DB round-trip.
       commitWindow.webContents.send("ai:gitCommitProposal", {
@@ -699,6 +774,7 @@ export async function handleGitCommitProposal(
         commitMessage: proposalArgs.commitMessage,
         filesToStage: proposalArgs.filesToStage,
         workspacePath: target.workspacePath,
+        targetWorktree: target.worktree,
       });
     } else {
       console.warn("[MCP Server] No commitWindow found to send IPC event");
@@ -732,25 +808,47 @@ export async function handleGitCommitProposal(
       executeGitCommitAcrossRepos,
     } = await import("../../services/GitCommitService");
 
+    // #1682: heartbeat like the manual path, and honor a real Stop: an abort
+    // before the commit holds the repo lock means no commit at all.
+    const abortCommit = new AbortController();
+    cleanups.push(attachInteractivePromptCall({
+      request,
+      extra,
+      toolName: 'developer_git_commit_proposal',
+      onAbort: () => {
+        console.warn(`[MCP Server] Auto-commit call aborted by the client for proposal: ${proposalId}`);
+        abortCommit.abort();
+      },
+    }));
+
     let commitResult: {
       success: boolean;
       commitHash?: string;
       commitDate?: string;
       error?: string;
     };
-    try {
-      commitResult = await executeGitCommitAcrossRepos(
+    // #1682: run through the proposal's execution record, so its outcome is
+    // this proposal's own and never a look-alike commit.
+    commitResult = await runCommitProposalOnce(
+      targetSessionId,
+      proposalId,
+      commitProposalIdentity(target.workspacePath, commitMessage, filePaths, undefined, target.repoPath),
+      () => executeGitCommitAcrossRepos(
         target.workspacePath,
         commitMessage,
         filePaths,
-        { logContext: "[git:auto-commit]", env: getGitSubprocessEnv(), repoPath: target.repoPath }
-      );
-    } catch (error) {
-      console.error("[MCP Server] Auto-commit failed:", error);
-      commitResult = {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+        { logContext: "[git:auto-commit]", env: getGitSubprocessEnv(), repoPath: target.repoPath, signal: abortCommit.signal }
+      ),
+    );
+
+    let outcomeNote = "";
+    if (!commitResult.success) {
+      const outcome = await readProposalOutcome(targetSessionId, proposalId);
+      if (outcome.kind === "committed") {
+        commitResult = { success: true, commitHash: outcome.commitHash, commitDate: outcome.commitDate };
+      } else {
+        outcomeNote = `\n${noCommitNote(outcome, { retryable: isGitLockFailure(commitResult.error) })}`;
+      }
     }
 
     const response = createGitCommitProposalResponse(
@@ -840,7 +938,7 @@ export async function handleGitCommitProposal(
               response.commitDate
                 ? `\nCommit date: ${response.commitDate}`
                 : ""
-            }\nCommit message: ${commitMessage}`,
+            }\nCommit message: ${commitMessage}${expansionNote}`,
           },
         ],
         isError: false,
@@ -853,7 +951,7 @@ export async function handleGitCommitProposal(
           type: "text" as const,
           text: `Auto-commit failed: ${
             response.error || "No changes were committed"
-          }`,
+          }${outcomeNote}`,
         },
       ],
       isError: true,
@@ -898,11 +996,46 @@ export async function handleGitCommitProposal(
       error?: string;
       filesCommitted?: string[];
       commitMessage?: string;
+      /** Closed because the user sent a new message instead of answering (NIM-7642). */
+      superseded?: boolean;
     };
+
+    // NIM-7642: the user sent a new message instead of answering. The cancel
+    // goes through the proposal's execution record, which a Commit press also
+    // claims: if the press won, its commit owns the proposal and the send-now
+    // keeps waiting (#1682); if the cancel won, a later press is refused.
+    const unregisterWaiting = registerWaitingCommitProposal(targetSessionId, async () => {
+      if (settled) return false;
+      if (!(await cancelCommitProposalOnce(targetSessionId, proposalId))) return false;
+      // The response row closes the card, now and after a restart.
+      try {
+        await AgentMessagesRepository.create({
+          sessionId: targetSessionId,
+          source: "nimbalyst",
+          direction: "output",
+          createdAt: new Date(),
+          content: JSON.stringify({
+            type: "git_commit_proposal_response",
+            proposalId,
+            action: "cancelled",
+            respondedAt: Date.now(),
+            respondedBy: "desktop",
+          }),
+        });
+      } catch (error) {
+        console.error(`[MCP Server] Failed to record the closed commit proposal ${proposalId}:`, error);
+      }
+      if (!commitWindow.isDestroyed()) {
+        commitWindow.webContents.send("ai:gitCommitProposalResolved", { sessionId: targetSessionId, proposalId });
+      }
+      settle({ action: "cancelled", superseded: true }, "superseded");
+      return true;
+    });
 
     const settle = (result: CommitResult, source: string) => {
       if (settled) return;
       settled = true;
+      unregisterWaiting();
       detachCall?.();
       if (targetSessionId) clearLiveInteractivePrompt(targetSessionId);
 
@@ -916,6 +1049,16 @@ export async function handleGitCommitProposal(
       }
       ipcMain.removeListener(responseChannel, onResponse);
 
+      // #1682: a cancelled or failed answer can hide this proposal's own commit
+      // (a widget click still running when the client aborted). Ask its
+      // execution record, which waits for an execution still in progress.
+      if (result.action === "committed") return deliver(result, "");
+      void readProposalOutcome(targetSessionId, proposalId).then(outcome => outcome.kind === "committed"
+        ? deliver({ action: "committed", commitHash: outcome.commitHash, commitDate: outcome.commitDate, commitMessage: proposalArgs.commitMessage }, "")
+        : deliver(result, `\n${noCommitNote(outcome, { retryable: result.action === "error" && isGitLockFailure(result.error) })}`));
+    };
+
+    const deliver = (result: CommitResult, outcomeNote: string) => {
       if (result.action === "committed" && result.commitHash) {
         if (targetSessionId && targetSessionId !== "unknown") {
           // Record the sha -> session link for the Git Log panel
@@ -949,7 +1092,7 @@ export async function handleGitCommitProposal(
                   : ""
               }\nCommit message: ${
                 result.commitMessage || proposalArgs.commitMessage
-              }`,
+              }${expansionNote}`,
             },
           ],
           isError: false,
@@ -969,9 +1112,11 @@ export async function handleGitCommitProposal(
           content: [
             {
               type: "text",
-              text: result.error
+              text: (result.error
                 ? `Commit failed: ${result.error}`
-                : "User cancelled the commit proposal.",
+                : result.superseded
+                  ? "The user sent a new message instead of answering this commit proposal, so it was closed. Read their message before proposing a commit again."
+                  : "User cancelled the commit proposal.") + outcomeNote,
             },
           ],
           isError: result.error ? true : false,
@@ -1015,34 +1160,8 @@ export async function handleGitCommitProposal(
         }
 
         try {
-          const messages = await AgentMessagesRepository.list(
-            targetSessionId,
-            { limit: 20 }
-          );
-          for (const msg of messages) {
-            try {
-              const content = JSON.parse(msg.content);
-              if (
-                content.type === "git_commit_proposal_response" &&
-                content.proposalId === proposalId
-              ) {
-                settle(
-                  {
-                    action: content.action || "cancelled",
-                    commitHash: content.commitHash,
-                    commitDate: content.commitDate,
-                    error: content.error,
-                    filesCommitted: content.filesCommitted,
-                    commitMessage: content.commitMessage,
-                  },
-                  "db-poll"
-                );
-                return;
-              }
-            } catch {
-              // Not valid JSON, skip
-            }
-          }
+          const response = await findGitCommitProposalResponse(targetSessionId, proposalId);
+          if (response) settle(response, "db-poll");
         } catch {
           // Database error, continue polling
         }
@@ -1059,6 +1178,49 @@ export async function handleGitCommitProposal(
       reasoning: proposalArgs.reasoning,
     });
   });
+}
+
+/**
+ * #1955: the stored file list for a proposal that named a directory. Explicit
+ * files keep the agent's own entry (and status); expanded files carry the
+ * status git reported, the directory they came from, and the other session
+ * that edited them, so a reload renders the same widget.
+ */
+function proposalFilesFromExpansion(
+  requested: Array<string | { path: string; status: "added" | "modified" | "deleted" }>,
+  target: Awaited<ReturnType<typeof resolveGitCommitProposalTarget>>,
+): Array<string | {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  fromDirectory?: string;
+  otherSession?: { ownership: "other-session"; sessionId: string; sessionTitle?: string };
+}> {
+  const requestedByAbsolute = new Map<string, string | { path: string; status: "added" | "modified" | "deleted" }>();
+  target.expansion!.requestedPaths.forEach((absolute, index) => requestedByAbsolute.set(absolute, requested[index]));
+  return target.fileDetails!.map(file => {
+    if (!file.fromDirectory) {
+      const original = requestedByAbsolute.get(file.path);
+      return original && typeof original !== "string" ? { ...original, path: file.path } : file.path;
+    }
+    return {
+      path: file.path,
+      status: file.status ?? "modified",
+      fromDirectory: file.fromDirectory,
+      ...(file.otherSession ? { otherSession: file.otherSession } : {}),
+    };
+  });
+}
+
+/** Text appended to the tool result: what directories expanded to, and excludes that matched nothing. */
+function expansionResultNote(target: Awaited<ReturnType<typeof resolveGitCommitProposalTarget>>): string {
+  if (!target.expansion) return "";
+  const lines: string[] = [];
+  const expanded = Object.entries(target.expansion.expandedFrom);
+  if (expanded.length) lines.push(`Expanded: ${expanded.map(([dir, count]) => `${dir} (${count} files)`).join(", ")}.`);
+  if (target.expansion.unmatchedExcludes.length) {
+    lines.push(`excludePaths matched nothing: ${target.expansion.unmatchedExcludes.join(", ")}.`);
+  }
+  return lines.length ? `\n${lines.join("\n")}` : "";
 }
 
 // ============================================================
@@ -1198,18 +1360,10 @@ Prefer this tool over AskUserQuestion when input is richer than a flat list of o
   };
 }
 
-export function getRequestUserInputResponseChannel(
-  sessionId: string,
-  promptId: string,
-): string {
-  return `request-user-input-response:${sessionId || "unknown"}:${promptId}`;
-}
-
-export function getRequestUserInputFallbackResponseChannel(
-  sessionId: string,
-): string {
-  return `request-user-input-response:${sessionId || "unknown"}:__fallback__`;
-}
+export {
+  getRequestUserInputFallbackResponseChannel,
+  getRequestUserInputResponseChannel,
+} from "./interactivePromptFallback";
 
 export async function handleRequestUserInput(
   args: any,
@@ -1474,6 +1628,7 @@ export async function handleRequestUserInput(
               result: JSON.stringify({
                 cancelled,
                 answers: cancelled ? {} : answers,
+                ...(reason === 'superseded' ? { reason } : {}),
                 respondedBy,
                 respondedAt,
               }),
@@ -1492,6 +1647,7 @@ export async function handleRequestUserInput(
               type: "text",
               text: JSON.stringify({
                 cancelled: true,
+                ...(reason === 'superseded' ? { reason } : {}),
                 respondedBy,
                 respondedAt,
               }),
@@ -1523,10 +1679,11 @@ export async function handleRequestUserInput(
         answers?: Record<string, unknown>;
         cancelled?: boolean;
         respondedBy?: "desktop" | "mobile";
+        reason?: string;
       },
-    ) => settle(result, "ipc");
+    ) => settle(result, "ipc", settleReasonFromResponse(result));
 
-    const onFallbackResponse = (
+    const onFallbackResponse = async (
       _event: unknown,
       result: {
         promptId?: string;
@@ -1534,6 +1691,7 @@ export async function handleRequestUserInput(
         answers?: Record<string, unknown>;
         cancelled?: boolean;
         respondedBy?: "desktop" | "mobile";
+        reason?: string;
       },
     ) => {
       const responsePromptIds = [
@@ -1555,7 +1713,15 @@ export async function handleRequestUserInput(
       ) {
         return;
       }
-      settle(result, "ipc-fallback");
+      // The fallback accepts an unrelated id when this is the sole waiter, so an
+      // answer from a closed (e.g. superseded) form would settle this newer one.
+      for (const id of responsePromptIds) {
+        if (await isInteractivePromptClosed(sessionKey, id)) {
+          console.warn(`[MCP Server] PromptForUserInput ignored fallback answer for closed prompt ${id}`);
+          return;
+        }
+      }
+      settle(result, "ipc-fallback", settleReasonFromResponse(result));
     };
 
     ipcMain.on(responseChannel, onResponse);

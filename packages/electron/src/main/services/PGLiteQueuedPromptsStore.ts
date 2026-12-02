@@ -75,7 +75,11 @@ export interface QueuedPromptsStore {
    * forever would leave the prompt silently stuck.
    * Returns the number of rows failed.
    */
-  failAllPendingForSession(sessionId: string, errorMessage: string): Promise<number>;
+  failAllPendingForSession(
+    sessionId: string,
+    errorMessage: string,
+    options?: { keepAgentReports?: boolean },
+  ): Promise<number>;
 
   /**
    * Atomically claim a pending prompt for execution.
@@ -83,6 +87,9 @@ export interface QueuedPromptsStore {
    * This is the key atomic operation that prevents duplicate execution.
    */
   claim(id: string): Promise<QueuedPrompt | null>;
+
+  /** Return one undelivered claim to the pending queue without touching other turns. */
+  releaseClaim?(id: string): Promise<void>;
 
   /** Mark a prompt as completed */
   complete(id: string): Promise<void>;
@@ -200,6 +207,9 @@ function rowToQueuedPrompt(row: any): QueuedPrompt {
   };
 }
 
+/** Rows deleted per statement in `cleanup`, so a first prune of a large backlog never holds the worker. */
+const CLEANUP_BATCH_ROWS = 1000;
+
 export function createPGLiteQueuedPromptsStore(
   db: PGliteLike,
   ensureDbReady?: EnsureReadyFn
@@ -213,6 +223,17 @@ export function createPGLiteQueuedPromptsStore(
   return {
     async create(input: CreateQueuedPromptInput): Promise<QueuedPrompt> {
       await ensureReady();
+
+      // Every queue route (composer, voice, phone, agents) lands here. A
+      // workstream container only groups sessions and has no agent, so a
+      // prompt queued for it would never run.
+      const { rows: target } = await db.query<{ session_type: string | null }>(
+        `SELECT session_type FROM ai_sessions WHERE id = $1`,
+        [input.sessionId]
+      );
+      if (target[0]?.session_type === 'workstream') {
+        throw new Error(`Cannot queue a prompt for workstream ${input.sessionId}; start a session inside it instead`);
+      }
 
       const { rows } = await db.query<any>(
         `INSERT INTO queued_prompts (id, session_id, prompt, attachments, document_context)
@@ -287,13 +308,20 @@ export function createPGLiteQueuedPromptsStore(
       return rows.map((row) => row.session_id);
     },
 
-    async failAllPendingForSession(sessionId: string, errorMessage: string): Promise<number> {
+    async failAllPendingForSession(sessionId, errorMessage, options): Promise<number> {
       await ensureReady();
 
-      const { rows } = await db.query<any>(
+      const provenance = "document_context->'promptProvenance'";
+      const filter = options?.keepAgentReports
+        ? `AND NOT COALESCE(
+          ${provenance}->>'actor' = 'agent'
+          AND ${provenance}->>'origin' = 'session-orchestration'
+          AND ${provenance}->>'messageKind' IN ('report', 'status'), FALSE)`
+        : '';
+      const { rows } = await db.query<{ id: string }>(
         `UPDATE queued_prompts
          SET status = 'failed', completed_at = CURRENT_TIMESTAMP, error_message = $2
-         WHERE session_id = $1 AND status = 'pending'
+         WHERE session_id = $1 AND status = 'pending' ${filter}
          RETURNING id`,
         [sessionId, errorMessage]
       );
@@ -327,6 +355,15 @@ export function createPGLiteQueuedPromptsStore(
 
       console.log(`[QueuedPromptsStore] claim: successfully claimed prompt ${id}`);
       return rowToQueuedPrompt(rows[0]);
+    },
+
+    async releaseClaim(id: string): Promise<void> {
+      await ensureReady();
+      await db.query(
+        `UPDATE queued_prompts SET status = 'pending', claimed_at = NULL
+         WHERE id = $1 AND status = 'executing' AND document_context->'inboxDelivery' IS NULL`,
+        [id],
+      );
     },
 
     async complete(id: string): Promise<void> {
@@ -617,18 +654,26 @@ export function createPGLiteQueuedPromptsStore(
 
       const cutoffDate = new Date(Date.now() - olderThanMs);
 
-      const { rows } = await db.query<{ count: string }>(
-        `WITH deleted AS (
-           DELETE FROM queued_prompts
-           WHERE status IN ('completed', 'failed')
-             AND completed_at < $1
-           RETURNING 1
-         )
-         SELECT COUNT(*) as count FROM deleted`,
-        [cutoffDate]
-      );
+      // Bounded batches of plain DELETE ... RETURNING, which both PGLite and
+      // SQLite accept (a data-modifying CTE is Postgres-only). Only terminal
+      // rows are eligible; pending and executing prompts are never touched.
+      let count = 0;
+      for (;;) {
+        const { rows } = await db.query<{ id: string }>(
+          `DELETE FROM queued_prompts
+           WHERE id IN (
+             SELECT id FROM queued_prompts
+             WHERE status IN ('completed', 'failed')
+               AND completed_at < $1
+             LIMIT $2
+           )
+           RETURNING id`,
+          [cutoffDate, CLEANUP_BATCH_ROWS]
+        );
+        count += rows.length;
+        if (rows.length < CLEANUP_BATCH_ROWS) break;
+      }
 
-      const count = parseInt(rows[0]?.count || '0', 10);
       if (count > 0) {
         console.log(`[QueuedPromptsStore] Cleaned up ${count} old prompts`);
       }

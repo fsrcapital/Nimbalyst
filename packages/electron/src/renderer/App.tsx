@@ -78,7 +78,8 @@ import {
   setSelectedWorkstreamAtom,
   initSessionList,
 } from './store/atoms/sessions';
-import { dispatchCreateNewSession } from './store/actions/sessionHistoryActions';
+import { dispatchCreateNewSession, openWorktreeSessionActionAtom } from './store/actions/sessionHistoryActions';
+import { openSessionInOwningProject } from './store/actions/sessionNotificationNavigation';
 import { NavigationGutter } from './components/NavigationGutter';
 // NOTE: useTabs and useTabNavigation removed - EditorMode manages tabs now
 import type { ContentMode } from './types/WindowModeTypes';
@@ -120,10 +121,14 @@ import { initActionPromptListeners } from './store/listeners/actionPromptListene
 import { initAiCommandListeners } from './store/listeners/aiCommandListeners';
 import { initAppCommandListeners } from './store/listeners/appCommandListeners';
 import { initClaudeUsageListeners } from './store/listeners/claudeUsageListeners';
+import { initPromptSuggestionListeners } from './store/listeners/promptSuggestionListeners';
 import { initClaudeCliTerminalListeners } from './store/listeners/claudeCliTerminalListeners';
 import { initWindowFocusListeners } from './store/listeners/windowFocusListeners';
+import { initRailProjectListeners } from './store/listeners/railProjectListeners';
+import { initProjectMoveListeners } from './store/listeners/projectMoveListeners';
 import { initCodexUsageListeners } from './store/listeners/codexUsageListeners';
 import { initGeminiUsageListeners } from './store/listeners/geminiUsageListeners';
+import { initFileOpenListeners } from './store/listeners/fileOpenListeners';
 import { initFileChangeListeners } from './store/listeners/fileChangeListeners';
 import { initMcpListeners } from './store/listeners/mcpListeners';
 import { initMenuCommandListeners } from './store/listeners/menuCommandListeners';
@@ -140,6 +145,8 @@ import { initCollabReplicaListeners } from './store/listeners/collabReplicaListe
 import { initCollabConversionListeners } from './store/listeners/collabConversionListeners';
 import { initNotificationListeners } from './store/listeners/notificationListeners';
 import { initExtensionPermissionListeners } from './store/listeners/extensionPermissionListeners';
+import { initPanelGutterBadgeListeners } from './store/listeners/panelGutterBadgeListeners';
+import { initTerminalRevealListeners } from './store/listeners/terminalRevealListeners';
 import { initPermissionListeners } from './store/listeners/permissionListeners';
 import { initSoundListeners } from './store/listeners/soundListeners';
 import { initStytchAuthListeners } from './store/listeners/stytchAuthListeners';
@@ -149,10 +156,13 @@ import { initDbMigrationListeners } from './store/listeners/dbMigrationListeners
 import { initOpenAICodexAuthListeners } from './store/listeners/openAICodexAuthListeners';
 import { initThemeListener } from './store/listeners/themeListeners';
 import { initWindowMenuListener } from './store/listeners/windowMenuListeners';
+import { initProjectAppearanceListener } from './store/listeners/projectAppearanceListeners';
 import { initWorkspaceActivationListeners } from './store/listeners/workspaceActivationListeners';
 import { initWindowFullScreenListener } from './store/listeners/windowFullScreenListeners';
 import { initThemeFallbackListener } from './store/listeners/themeFallbackListeners';
 import { initTrackerSyncListeners } from './store/listeners/trackerSyncListeners';
+import { installLocalWikiTrackerWriter } from './services/localWikiTrackerWrites';
+import { createTrackerItem } from './services/localWikiTrackerRecords';
 import { initPullRequestListeners } from './store/listeners/pullRequestListeners';
 import { initGithubIssueListeners } from './store/listeners/githubIssueListeners';
 import { initReadReceiptListeners } from './store/listeners/readReceiptListeners';
@@ -161,9 +171,16 @@ import { initBlitzListeners } from './store/listeners/blitzListeners';
 import { initUpdateListeners } from './store/listeners/updateListeners';
 import { initWalkthroughListeners } from './store/listeners/walkthroughListeners';
 import { initWakeupListeners } from './store/listeners/wakeupListener';
+import { initDictationListeners } from './store/listeners/dictationListeners';
+import { installDictationShortcut } from './dictation/dictationShortcut';
+import { getDictationController } from './dictation/dictationController';
+import { DictationPendingOverlay } from './dictation/DictationPendingOverlay';
 import { TrackerMode } from './components/TrackerMode';
 import { PullRequestMode, type PullRequestModeRef } from './components/PullRequestMode';
 import { CollabMode, type CollabModeRef } from './components/CollabMode';
+import { navigatePagesHistory } from './components/CollabMode/pagesTabNavigation';
+import { openAgentEditedPage, openFileAsWikiPage } from './utils/agentEditedPage';
+import { openConsoleLinkInWindow } from './utils/openConsoleLink';
 import {
   OrgModeHost,
   PROJECT_ORG_MODE_SURFACE_ID,
@@ -190,6 +207,7 @@ import { organizationDirectoryAtom, personalAccountsAtom } from './store/atoms/s
 import {
   activeWorkspacePathAtom,
   multiProjectModeAtom,
+  openProjectsAtom,
   addOpenProjectAtom as addOpenProjectAction,
 } from './store/atoms/openProjects';
 import { registerDocumentLinkPlugin } from './plugins/registerDocumentLinkPlugin';
@@ -198,6 +216,10 @@ import { registerAIChatPlugin } from './plugins/registerAIChatPlugin';
 import { registerTrackerPlugin } from './plugins/registerTrackerPlugin';
 import { registerSearchReplacePlugin } from './plugins/registerSearchReplacePlugin';
 import { registerEmbedFrame } from './components/EmbedFrame';
+import { registerCodeExcerptHost } from './plugins/registerCodeExcerptHost';
+import { registerTransclusionHost } from './plugins/registerTransclusionHost';
+import { registerActionButtonHost } from './plugins/registerActionButtonHost';
+import { registerPageKnowledgePlugin } from './plugins/registerPageKnowledgePlugin';
 import { registerExtensionSystem, setExtensionWorkspacePath } from './plugins/registerExtensionSystem';
 import { SettingsView } from './components/Settings/SettingsView';
 import type { SettingsCategory } from './components/Settings/SettingsSidebar';
@@ -218,6 +240,8 @@ import {
   initializePanelRegistry,
   getPanelById,
   PanelContainer,
+  togglePanelPane,
+  useFullscreenPanelPaneControls,
   electronStorageBackend,
   initializeElectronStorageBackend,
 } from './extensions/panels';
@@ -294,8 +318,13 @@ import {
   closeTerminalPanelAtom,
   openTerminalPanelAtom,
   loadTerminalPanelState,
-  resetTerminalPanelHydration,
 } from './store/atoms/terminals';
+
+interface TitleBarGitActionState {
+  busyAction: 'pull' | 'push' | null;
+  feedback: { kind: 'success' | 'error'; message: string } | null;
+}
+const IDLE_TITLE_BAR_GIT_ACTION: TitleBarGitActionState = { busyAction: null, feedback: null };
 
 logger.ui.info('App.tsx loading');
 logger.ui.info('About to import NimbalystEditor');
@@ -330,6 +359,10 @@ if (!pluginsRegistered) {
   registerAIChatPlugin();
   registerSearchReplacePlugin(); // Search/replace bar in fixed tab header
   registerEmbedFrame(); // Inline embeds of extension editors in markdown docs
+  registerTransclusionHost(); // Live read-only sections of other pages
+  registerCodeExcerptHost(); // Repo reads and open-at-line for code excerpts
+  registerActionButtonHost(); // Start-session and new-item buttons in pages
+  registerPageKnowledgePlugin(); // Marks list source, citation jumps, mark author
   pluginsRegistered = true;
 }
 
@@ -401,15 +434,21 @@ export default function App() {
     const cleanupAiCommands = initAiCommandListeners();
     const cleanupAppCommands = initAppCommandListeners();
     const cleanupClaude = initClaudeUsageListeners();
+    const cleanupPromptSuggestion = initPromptSuggestionListeners();
     const cleanupClaudeCliTerminal = initClaudeCliTerminalListeners();
     const cleanupWindowFocus = initWindowFocusListeners();
+    const cleanupRailProjects = initRailProjectListeners();
+    const cleanupProjectMoves = initProjectMoveListeners();
     const cleanupCodex = initCodexUsageListeners();
     const cleanupGemini = initGeminiUsageListeners();
+    const cleanupFileOpen = initFileOpenListeners();
     const cleanupFileChange = initFileChangeListeners();
     const cleanupMcp = initMcpListeners();
     const cleanupMenuCommand = initMenuCommandListeners();
     const cleanupNotification = initNotificationListeners();
     const cleanupExtensionPermission = initExtensionPermissionListeners();
+    const cleanupPanelGutterBadges = initPanelGutterBadgeListeners();
+    const cleanupTerminalReveal = initTerminalRevealListeners();
     const cleanupPermission = initPermissionListeners();
     const cleanupSound = initSoundListeners();
     const cleanupStytchAuth = initStytchAuthListeners();
@@ -419,6 +458,7 @@ export default function App() {
     const cleanupTheme = initThemeListener();
     const cleanupThemeFallback = initThemeFallbackListener();
     const cleanupTrackerSync = initTrackerSyncListeners();
+    const cleanupLocalWikiTrackerWriter = installLocalWikiTrackerWriter();
     const cleanupWorktree = initWorktreeListeners();
     const cleanupPullRequest = initPullRequestListeners();
     const cleanupGithubIssue = initGithubIssueListeners();
@@ -427,6 +467,8 @@ export default function App() {
     const cleanupUpdate = initUpdateListeners();
     const cleanupWalkthrough = initWalkthroughListeners();
     const cleanupWakeup = initWakeupListeners();
+    const cleanupDictation = initDictationListeners();
+    const cleanupDictationShortcut = installDictationShortcut(getDictationController);
     const cleanupNetworkAvailability = initNetworkAvailabilityListeners();
     const cleanupTeamInbox = initTeamInboxListeners();
     const cleanupConversations = initConversationListeners();
@@ -440,8 +482,10 @@ export default function App() {
     const cleanupCollabConversion = initCollabConversionListeners();
     const cleanupWindowMenu = initWindowMenuListener();
     const cleanupWindowFullScreen = initWindowFullScreenListener();
+    const cleanupProjectAppearance = initProjectAppearanceListener();
     const cleanupWorkspaceActivation = initWorkspaceActivationListeners();
     return () => {
+      cleanupProjectAppearance();
       cleanupWorkspaceActivation?.();
       cleanupWindowMenu?.();
       cleanupWindowFullScreen?.();
@@ -449,15 +493,21 @@ export default function App() {
       cleanupAiCommands?.();
       cleanupAppCommands?.();
       cleanupClaude?.();
+      cleanupPromptSuggestion?.();
       cleanupClaudeCliTerminal?.();
       cleanupWindowFocus?.();
+      cleanupRailProjects?.();
+      cleanupProjectMoves?.();
       cleanupCodex?.();
       cleanupGemini?.();
+      cleanupFileOpen();
       cleanupFileChange?.();
       cleanupMcp?.();
       cleanupMenuCommand?.();
       cleanupNotification?.();
       cleanupExtensionPermission?.();
+      cleanupPanelGutterBadges();
+      cleanupTerminalReveal();
       cleanupPermission?.();
       cleanupSound?.();
       cleanupStytchAuth?.();
@@ -467,6 +517,7 @@ export default function App() {
       cleanupTheme?.();
       cleanupThemeFallback?.();
       cleanupTrackerSync?.();
+      cleanupLocalWikiTrackerWriter();
       cleanupWorktree?.();
       cleanupPullRequest?.();
       cleanupGithubIssue?.();
@@ -475,6 +526,8 @@ export default function App() {
       cleanupUpdate?.();
       cleanupWalkthrough?.();
       cleanupWakeup?.();
+      cleanupDictation();
+      cleanupDictationShortcut();
       cleanupNetworkAvailability?.();
       cleanupTeamInbox?.();
       cleanupConversations?.();
@@ -654,6 +707,7 @@ export default function App() {
   // Check if a fullscreen extension panel is active (hides other content modes)
   const activeFullscreenPanel = activeExtensionPanel ? getPanelById(activeExtensionPanel) : null;
   const isFullscreenPanelActive = activeFullscreenPanel?.placement === 'fullscreen';
+  const fullscreenPanelPaneControls = useFullscreenPanelPaneControls(isFullscreenPanelActive ? activeExtensionPanel : null);
 
   // Window mode - which view is active (files, agent, settings)
   const activeMode = useAtomValue(windowModeAtom);
@@ -671,13 +725,12 @@ export default function App() {
   const toggleExpandedTabVersion = useAtomValue(toggleExpandedTabRequestAtom);
   const gitStatus = useAtomValue(gitStatusAtom);
   const setGitStatus = useSetAtom(gitStatusAtom);
-  // Projection of the main-process Git journal, so the title bar shows commands
-  // this window did not start (Git panel, agent sessions) as well as its own.
-  const gitActivity = useGitActivity(workspacePath);
-  const [gitActionState, setGitActionState] = useState<{
-    busyAction: 'pull' | 'push' | null;
-    feedback: { kind: 'success' | 'error'; message: string } | null;
-  }>({ busyAction: null, feedback: null });
+  // The title bar's own pull/push, per repository: a pull in one repository
+  // must not grey out pull and push for the others.
+  const [gitActionByRepo, setGitActionByRepo] = useState<Record<string, TitleBarGitActionState>>({});
+  const setGitActionForRepo = useCallback((repoPath: string, update: (current: TitleBarGitActionState) => TitleBarGitActionState) => {
+    setGitActionByRepo((current) => ({ ...current, [repoPath]: update(current[repoPath] ?? IDLE_TITLE_BAR_GIT_ACTION) }));
+  }, []);
 
   /**
    * Which repository the title-bar indicator reports on.
@@ -700,6 +753,16 @@ export default function App() {
     (pinnedGitRepoPath && workspaceRepoPaths.includes(pinnedGitRepoPath) ? pinnedGitRepoPath : null)
     ?? activeFileRepoPath
     ?? workspacePath;
+  const gitActionState = (gitRepoPath && gitActionByRepo[gitRepoPath]) || IDLE_TITLE_BAR_GIT_ACTION;
+
+  // Projection of the main-process Git journal, so the title bar shows commands
+  // this window did not start (Git panel, agent sessions) as well as its own --
+  // in every repository of the workspace, since the journal is kept per repository.
+  const gitActivityRepoPaths = useMemo(
+    () => (workspacePath ? [workspacePath, ...workspaceRepoPaths] : workspaceRepoPaths),
+    [workspacePath, workspaceRepoPaths],
+  );
+  const gitActivity = useGitActivity(gitActivityRepoPaths);
 
   // Branch per repo for the git menu's repository rows. Read on menu open
   // rather than kept live: N repos would otherwise mean N `git status` reads
@@ -724,12 +787,14 @@ export default function App() {
   const gitReposForTopBar = useMemo(() => {
     if (workspaceRepoPaths.length < 2) return [];
     const labels = repoLabels(workspaceRepoPaths);
+    const runningIn = new Set(gitActivity.runningEntries.map((entry) => entry.repoPath));
     return workspaceRepoPaths.map((repoPath) => ({
       path: repoPath,
       label: labels[repoPath] ?? repoPath,
       branch: gitBranchByRepo[repoPath],
+      busy: runningIn.has(repoPath) || gitActionByRepo[repoPath]?.busyAction != null,
     }));
-  }, [workspaceRepoPaths, gitBranchByRepo]);
+  }, [workspaceRepoPaths, gitBranchByRepo, gitActivity, gitActionByRepo]);
   const [agentPanelState, setAgentPanelState] = useState<AgentModePanelState>({
     available: false,
     visible: false,
@@ -753,7 +818,7 @@ export default function App() {
     setCollabPanelState({ sidebarCollapsed: false, chatCollapsed: false });
     setPrPanelState({ chatCollapsed: false });
     setAgentPanelState({ available: false, visible: false, mode: 'edited-files' });
-    setGitActionState({ busyAction: null, feedback: null });
+    setGitActionByRepo({});
   }, [workspacePath]);
 
   useEffect(() => {
@@ -843,10 +908,9 @@ export default function App() {
       requestedAt: request.requestedAt || new Date().toISOString(),
       token: Date.now(),
     });
-    setSettingsInitialCategory('marketplace');
-    incrementSettingsKey();
+    navigateSettingsInPlace({ category: 'marketplace', scope: 'application' });
     setTimeout(() => setActiveMode('settings'), 0);
-  }, [incrementSettingsKey, setActiveMode, setSettingsInitialCategory]);
+  }, [navigateSettingsInPlace, setActiveMode]);
 
   const clearMarketplaceInstallRequest = useCallback((token: number) => {
     setMarketplaceInstallRequest((currentRequest) => {
@@ -856,8 +920,11 @@ export default function App() {
   }, []);
 
   // Unified navigation history (cross-mode back/forward)
-  const goBack = useSetAtom(goBackAtom);
-  const goForward = useSetAtom(goForwardAtom);
+  // While Pages is shown, Back and Forward step its active tab instead.
+  const goBackInWindow = useSetAtom(goBackAtom);
+  const goForwardInWindow = useSetAtom(goForwardAtom);
+  const goBack = useCallback(() => { if (!navigatePagesHistory(-1)) goBackInWindow(); }, [goBackInWindow]);
+  const goForward = useCallback(() => { if (!navigatePagesHistory(1)) goForwardInWindow(); }, [goForwardInWindow]);
 
   // Onboarding dialogs (UnifiedOnboarding, WindowsClaudeCodeWarning) - managed via DialogProvider
   useOnboarding({
@@ -1015,7 +1082,6 @@ export default function App() {
   // Load terminal panel state from terminal store into Jotai atoms
   useEffect(() => {
     if (!workspacePath) return;
-    resetTerminalPanelHydration();
     void loadTerminalPanelState(workspacePath);
   }, [workspacePath]);
 
@@ -1149,7 +1215,7 @@ export default function App() {
   const pullRequestModeRef = useRef<PullRequestModeRef | null>(null);
 
   const toggleActiveLeftPane = useCallback(() => {
-    if (isFullscreenPanelActive) return;
+    if (isFullscreenPanelActive) return void togglePanelPane(activeExtensionPanel!, 'left');
     if (activeMode === 'files') {
       editorModeRef.current?.toggleSidebarCollapsed();
     } else if (activeMode === 'agent') {
@@ -1161,10 +1227,10 @@ export default function App() {
     } else if (activeMode === 'org') {
       orgModeRef.current?.toggleSidebarCollapsed();
     }
-  }, [activeMode, isFullscreenPanelActive, toggleAgentCollapsed, toggleTrackerCollapsed]);
+  }, [activeMode, activeExtensionPanel, isFullscreenPanelActive, toggleAgentCollapsed, toggleTrackerCollapsed]);
 
   const toggleActiveRightPane = useCallback(() => {
-    if (isFullscreenPanelActive) return;
+    if (isFullscreenPanelActive) return void togglePanelPane(activeExtensionPanel!, 'right');
     if (activeMode === 'files') {
       editorModeRef.current?.toggleAIChatCollapsed();
     } else if (activeMode === 'agent') {
@@ -1174,7 +1240,7 @@ export default function App() {
     } else if (activeMode === 'pr-review') {
       pullRequestModeRef.current?.toggleChatCollapsed();
     }
-  }, [activeMode, isFullscreenPanelActive]);
+  }, [activeMode, activeExtensionPanel, isFullscreenPanelActive]);
 
   // Expand the active tab to fill the window — the menu/shortcut equivalent of
   // double-clicking a tab. Only the modes that own editor tabs implement it.
@@ -1207,7 +1273,7 @@ export default function App() {
   }, [toggleExpandedTabVersion, toggleActiveEditorMaximized]);
 
   const windowTopBarPanelControls = useMemo<WindowTopBarPanelControls | undefined>(() => {
-    if (isFullscreenPanelActive) return undefined;
+    if (isFullscreenPanelActive) return fullscreenPanelPaneControls;
     if (activeMode === 'files') {
       return {
         left: {
@@ -1284,6 +1350,7 @@ export default function App() {
     collabPanelState,
     filesAIChatCollapsed,
     filesSidebarCollapsed,
+    fullscreenPanelPaneControls,
     isFullscreenPanelActive,
     prPanelState,
     toggleActiveLeftPane,
@@ -1388,7 +1455,7 @@ export default function App() {
       files: 'Files',
       agent: 'Agent',
       tracker: 'Tracker',
-      collab: 'Shared Docs',
+      collab: 'Wiki',
       org: 'Organization',
       'pr-review': 'PR Review',
       settings: 'Settings',
@@ -1405,42 +1472,47 @@ export default function App() {
    * that broadcast and could put the older answer on screen.
    */
   const runTitleBarGitAction = useCallback(async (action: 'pull' | 'push') => {
-    if (!gitRepoPath || gitActionState.busyAction) return;
-    setGitActionState({ busyAction: action, feedback: null });
+    // The repository is fixed at the click: the result lands on it even when
+    // the user has moved the indicator to another repository meanwhile.
+    const repoPath = gitRepoPath;
+    if (!repoPath || gitActionByRepo[repoPath]?.busyAction) return;
+    setGitActionForRepo(repoPath, () => ({ busyAction: action, feedback: null }));
     try {
-      const result = await window.electronAPI.invoke(`git:${action}`, gitRepoPath);
+      const result = await window.electronAPI.invoke(`git:${action}`, repoPath);
       if (!result?.success) {
         throw new Error(result?.error || `Git ${action} failed`);
       }
-      setGitActionState({
+      setGitActionForRepo(repoPath, () => ({
         busyAction: null,
         feedback: {
           kind: 'success',
           message: action === 'pull' ? 'Pull completed' : 'Push completed',
         },
-      });
+      }));
     } catch (error) {
-      setGitActionState({
+      setGitActionForRepo(repoPath, () => ({
         busyAction: null,
         feedback: {
           kind: 'error',
           message: error instanceof Error ? error.message : String(error),
         },
-      });
+      }));
     }
-  }, [gitActionState.busyAction, gitRepoPath]);
+  }, [gitActionByRepo, gitRepoPath, setGitActionForRepo]);
 
   const handleOpenGitLog = useCallback((options?: { showOutput?: boolean }) => {
     const panelId = 'com.nimbalyst.git.git-log';
     const panel = getPanelById(panelId);
     if (!panel || panel.placement !== 'bottom') {
-      setGitActionState({
-        busyAction: null,
-        feedback: {
-          kind: 'error',
-          message: 'Git Log is not available. Enable the Git extension to open it.',
-        },
-      });
+      if (gitRepoPath) {
+        setGitActionForRepo(gitRepoPath, (current) => ({
+          ...current,
+          feedback: {
+            kind: 'error',
+            message: 'Git Log is not available. Enable the Git extension to open it.',
+          },
+        }));
+      }
       return;
     }
     setActiveExtensionBottomPanel(panelId);
@@ -1454,18 +1526,20 @@ export default function App() {
         }),
       );
     }
-  }, [closeTerminalPanel, workspacePath]);
+  }, [closeTerminalPanel, workspacePath, gitRepoPath, setGitActionForRepo]);
 
   const handleOpenGitActivity = useCallback(() => {
     handleOpenGitLog({ showOutput: true });
   }, [handleOpenGitLog]);
 
   const gitActivityForTopBar = useMemo<WindowTopBarGitActivity>(() => {
+    const labels = workspaceRepoPaths.length > 1 ? repoLabels(workspaceRepoPaths) : null;
     const toIndicatorEntry = (entry: GitActivityEntry): WindowTopBarGitActivityEntry => ({
       id: entry.id,
       command: entry.command,
       source: entry.source ?? 'nimbalyst',
       sessionId: entry.sessionId,
+      repoLabel: labels ? labels[entry.repoPath] : undefined,
     });
     return {
       running: gitActivity.runningEntries.map(toIndicatorEntry),
@@ -1473,17 +1547,17 @@ export default function App() {
         ? toIndicatorEntry(gitActivity.latestRunningEntry)
         : null,
     };
-  }, [gitActivity]);
+  }, [gitActivity, workspaceRepoPaths]);
 
   const handleOpenGitExtensionSettings = useCallback(() => {
-    setGitActionState({ busyAction: null, feedback: null });
+    if (gitRepoPath) setGitActionForRepo(gitRepoPath, (current) => ({ ...current, feedback: null }));
     store.set(openSettingsCommandAtom, {
       category: 'installed-extensions',
       scope: 'application',
       anchor: 'installed-extension-com.nimbalyst.git',
       timestamp: Date.now(),
     });
-  }, []);
+  }, [gitRepoPath, setGitActionForRepo]);
 
   const openHistoryForCurrentDocument = useCallback(() => {
     const mode = activeModeStateRef.current;
@@ -1673,6 +1747,15 @@ export default function App() {
     }
   }, [workspacePath, setActiveMode]);
 
+  // A transcript link: a Local wiki page opens in Pages, anything else in Files.
+  const handleFileLinkOpen = useCallback(async (filePath: string, location?: EditorRevealPosition) => {
+    if (workspacePath && await openFileAsWikiPage(filePath, workspacePath, 'agent_tool')) {
+      if (location) revealEditorPosition(filePath, location);
+      return;
+    }
+    await handleWorkspaceFileSelect(filePath, location);
+  }, [workspacePath, handleWorkspaceFileSelect]);
+
   // Configure aiToolService with handleWorkspaceFileSelect
   useEffect(() => {
     aiToolService.setHandleWorkspaceFileSelectFunction(handleWorkspaceFileSelect);
@@ -1745,10 +1828,12 @@ export default function App() {
         }));
       },
       restoreSettings: (state) => {
-        // Switch to settings mode and select the category. In-place nav clears
-        // any stale deep-link destination so restored scope/category holds.
+        // Restore the selected project too; it may differ from the active one.
         navigateSettingsInPlace({
           category: state.category as any,
+          destination: state.scope === 'project' && state.target
+            ? { scope: 'project', category: state.category as any, target: state.target }
+            : undefined,
           scope: state.scope === 'user' || state.scope === 'organization'
             ? 'application'
             : state.scope === 'personal'
@@ -2084,7 +2169,6 @@ export default function App() {
     setActiveMode,
     activeModeStateRef,
     editorModeRef,
-    agentModeRef,
     toggleAgentCollapsed,
     toggleActiveLeftPane,
     openHistoryForCurrentDocument,
@@ -2122,8 +2206,16 @@ export default function App() {
   // Listen for tracker item navigation events (from TrackerToolWidget in transcript)
   useEffect(() => {
     const handleNavigateTrackerItem = (e: Event) => {
-      const itemId = (e as CustomEvent).detail?.itemId;
+      const detail = (e as CustomEvent).detail;
+      const itemId = detail?.itemId;
       if (typeof itemId !== 'string') return;
+
+      // A reference in a page shown in Pages opens the typed page there, like
+      // any page link: the current tab, or a new one on Cmd/Ctrl.
+      if (activeModeStateRef.current === 'collab' && detail.fromPage && workspacePath) {
+        void openAgentEditedPage(`tracker://${itemId}`, workspacePath, { source: 'embedded_document', options: { newTab: Boolean(detail.newTab) } });
+        return;
+      }
 
       // Contextual navigation: in Agent Mode with a workstream selected, open
       // the tracker as a workstream resource tab (statefully attached to the
@@ -2198,7 +2290,8 @@ export default function App() {
       try {
         const prefix = (item.type || 'itm').substring(0, 3);
         const id = `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).substring(2, 8)}`;
-        const result = await window.electronAPI.documentService.createTrackerItem({
+        // A wiki type's item is a file in the Local wiki; any other stays in the app database.
+        const result = await createTrackerItem({
           id,
           type: item.type,
           title: item.title || `New ${item.type}`,
@@ -2237,6 +2330,14 @@ export default function App() {
         });
       }
 
+      // A session from another project must open in that project, not under
+      // whichever project is active: in another rail project, or with the
+      // rail off, in that project's own window.
+      if (eventWorkspacePath && eventWorkspacePath !== store.get(activeWorkspacePathAtom)) {
+        await openSessionInOwningProject({ sessionId, workspacePath: eventWorkspacePath, sourceLabel: '' });
+        return;
+      }
+
       setActiveMode('agent');
 
       // Open the session using the AgentMode ref
@@ -2249,6 +2350,23 @@ export default function App() {
     return () => window.removeEventListener('open-ai-session', handleOpenAiSession as unknown as EventListener);
   }, [setActiveMode]);
 
+  // #1959: the Git panel's branch switcher asks to open the worktree session
+  // that already has a branch checked out, instead of switching to it.
+  useEffect(() => {
+    const handleOpenWorktreeSession = async (event: CustomEvent<{ worktreeId?: string }>) => {
+      const worktreeId = event.detail?.worktreeId;
+      if (!worktreeId) return;
+      try {
+        const sessionId = await store.set(openWorktreeSessionActionAtom, worktreeId);
+        if (sessionId) setActiveMode('agent');
+      } catch (error) {
+        console.error('[App] Failed to open worktree session:', error);
+      }
+    };
+    window.addEventListener('nimbalyst:open-worktree-session', handleOpenWorktreeSession as unknown as EventListener);
+    return () => window.removeEventListener('nimbalyst:open-worktree-session', handleOpenWorktreeSession as unknown as EventListener);
+  }, [setActiveMode]);
+
   // Receive explicit git-extension selections and seed a new standalone commit session.
   useEffect(() => {
     const handleCommitWithAi = async (event: CustomEvent<{
@@ -2257,8 +2375,16 @@ export default function App() {
       repoPath?: string;
       files: SelectedCommitFile[];
     }>) => {
-      const { workspacePath: commitWorkspacePath, repoPath: commitRepoPath, files } = event.detail ?? {};
-      if (!commitWorkspacePath || !Array.isArray(files) || files.length === 0) return;
+      const { repoPath: commitRepoPath, files } = event.detail ?? {};
+      if (!Array.isArray(files) || files.length === 0) return;
+
+      // The session is created against the active workspace (see
+      // createNewSessionActionAtom), so it must be addressed by that path too.
+      // The event's `workspacePath` cannot be trusted for this: a git panel
+      // scoped to a nested repo reports the repo, and main rejects a session
+      // addressed by any path other than the one it was created in.
+      const sessionWorkspacePath = store.get(activeWorkspacePathAtom);
+      if (!sessionWorkspacePath) return;
 
       const commitFiles = mapSelectedCommitFiles(files);
       if (commitFiles.length === 0) {
@@ -2270,8 +2396,6 @@ export default function App() {
       }
 
       try {
-        // The git panel's workspacePath is the extension host's, i.e. the active
-        // workspace — the same path createNewSessionActionAtom creates against.
         const model = store.get(defaultAgentModelAtom);
         const provider = resolveProviderFromModel(model);
         const sessionId = await dispatchCreateNewSession({
@@ -2286,7 +2410,7 @@ export default function App() {
 
         // The atom selects the session but does not switch modes or open a tab.
         window.dispatchEvent(new CustomEvent('open-ai-session', {
-          detail: { sessionId, workspacePath: commitWorkspacePath },
+          detail: { sessionId, workspacePath: sessionWorkspacePath },
         }));
 
         const message = buildSelectedCommitPrompt(commitFiles, commitRepoPath);
@@ -2302,7 +2426,7 @@ export default function App() {
         if (isClaudeCliTerminalSession(provider)) {
           await window.electronAPI.invoke('ai:createQueuedPrompt', sessionId, message, [], docContext);
         } else {
-          await window.electronAPI.invoke('ai:sendMessage', message, docContext, sessionId, commitWorkspacePath);
+          await window.electronAPI.invoke('ai:sendMessage', message, docContext, sessionId, sessionWorkspacePath);
         }
       } catch (error) {
         console.error('[App] Commit with AI failed:', error);
@@ -2323,13 +2447,14 @@ export default function App() {
 
   // Handle QuickOpen file selection - delegates to EditorMode and switches mode if needed
   const handleQuickOpenFileSelect = useCallback(async (filePath: string) => {
+    if (workspacePath && await openFileAsWikiPage(filePath, workspacePath, 'quick_open')) return;
     setActiveMode('files');
 
     // Delegate to EditorMode's file selection handler
     if (editorModeRef.current) {
       await editorModeRef.current.selectFile(filePath);
     }
-  }, [setActiveMode]);
+  }, [workspacePath, setActiveMode]);
 
   // Handle QuickOpen folder selection - switches to files mode so the file tree is visible
   const handleQuickOpenFolderSelect = useCallback(() => {
@@ -2393,16 +2518,17 @@ export default function App() {
             if (initialState.workspacePath) {
               await initWindowMode(initialState.workspacePath);
               // Initialize unified navigation history
-              await initNavigationHistory(initialState.workspacePath);
+              await initNavigationHistory(initialState.workspacePath, { setActive: false });
 
-              // Seed the multi-project rail: this window's primary
-              // workspace is always represented in the rail (visible only
-              // when multiProjectMode is on, hidden otherwise).
-              addOpenProject({
-                path: initialState.workspacePath,
-                name: initialState.workspaceName ?? initialState.workspacePath,
-                openedAt: Date.now(),
-              });
+              // Preserve the restored selection if the primary is already
+              // present. Adding it again would activate it after these awaits.
+              if (!store.get(openProjectsAtom).some(project => project.path === initialState.workspacePath)) {
+                addOpenProject({
+                  path: initialState.workspacePath,
+                  name: initialState.workspaceName ?? initialState.workspacePath,
+                  openedAt: Date.now(),
+                });
+              }
             }
           }
         }
@@ -2722,6 +2848,10 @@ export default function App() {
           if (href && (href.startsWith('http://') || href.startsWith('https://'))) {
             event.preventDefault();
             event.stopPropagation();
+
+            // A console link in a page shown in Pages navigates like any page
+            // link there (the current tab, or a new one on Cmd/Ctrl).
+            if (anchor.closest('.collab-mode .tab-content') && openConsoleLinkInWindow(href, { newTab: event.metaKey || event.ctrlKey })) return;
 
             // Open in default browser
             window.electronAPI.openExternal(href).catch((error) => {
@@ -3074,7 +3204,7 @@ export default function App() {
                   ref={collabModeRef}
                   workspacePath={workspacePath}
                   isActive={activeMode === 'collab'}
-                  onFileOpen={handleWorkspaceFileSelect}
+                  onFileOpen={handleFileLinkOpen}
                   onPanelStateChange={setCollabPanelState}
                 />
               )}
@@ -3134,7 +3264,7 @@ export default function App() {
                           ref={chatSidebarRef}
                           workspacePath={workspacePath}
                           documentContext={extensionPanelDocumentContext}
-                          onFileOpen={handleWorkspaceFileSelect}
+                          onFileOpen={handleFileLinkOpen}
                         />
                       </div>
                     )}
@@ -3219,15 +3349,14 @@ export default function App() {
       {/* UnifiedOnboarding is now managed by DialogProvider via useOnboarding hook */}
       {/* ClaudeCommandsToast removed - commands now via extension-based plugins */}
       <ErrorToastContainer />
+      <DictationPendingOverlay />
       <ExtensionHostComponents />
       <ExtensionPermissionPrompt />
       <UpdateToast />
       <ProjectTrustToast
         workspacePath={workspacePath}
         onOpenSettings={() => {
-          setSettingsInitialCategory('project-agent-permissions');
-          setSettingsInitialScope('project');
-          incrementSettingsKey();
+          navigateSettingsInPlace({ category: 'project-agent-permissions', scope: 'project' });
           setTimeout(() => setActiveMode('settings'), 0);
         }}
         forceShow={forceShowTrustToast}

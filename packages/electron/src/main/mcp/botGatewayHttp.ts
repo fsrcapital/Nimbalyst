@@ -3,10 +3,11 @@ import type { BotAccess } from '../services/BotAccess';
 import type { BotConnection } from '../../shared/botAccess';
 import type { RemoteGatewayDependencies } from './remoteGateway';
 import { createBotGatewayRouter } from './botGateway';
+import type { SessionWebhooks } from '../services/SessionWebhooks';
 
 const MAX_BODY_BYTES = 256 * 1024;
 
-export function createBotGatewayHttpHandler(getAccess: () => BotAccess, dependencies: (bot: BotConnection) => RemoteGatewayDependencies) {
+export function createBotGatewayHttpHandler(getAccess: () => BotAccess, dependencies: (bot: BotConnection) => RemoteGatewayDependencies, webhooks?: () => SessionWebhooks) {
   return async (req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> => {
     const send = (status: number, body: unknown) => {
       res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -31,10 +32,11 @@ export function createBotGatewayHttpHandler(getAccess: () => BotAccess, dependen
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
         catch { send(400, { error: 'A JSON request body is required.' }); return; }
       }
-      const response = await createBotGatewayRouter(access, dependencies)({ method: req.method ?? 'GET', pathname, token, body });
+      if (req.method === 'GET') body = { workspacePath: new URL(req.url ?? '/', 'http://localhost').searchParams.get('workspacePath') };
+      const response = await createBotGatewayRouter(access, dependencies, webhooks)({ method: req.method ?? 'GET', pathname, token, body });
       send(response.status, response.body);
     } catch (caught) {
-      console.error('[BotGateway] HTTP request failed', caught);
+      console.error('[BotGateway] HTTP request failed');
       if (!res.headersSent) send(500, { error: 'Desktop bot gateway could not complete the request.' });
       else res.end();
     }

@@ -1,4 +1,4 @@
-import { globalRegistry } from '@nimbalyst/tracker-schema';
+import { globalRegistry, scopeValidationToChanges } from '@nimbalyst/tracker-schema';
 import type { TrackerItem } from '@nimbalyst/runtime';
 import { getCurrentIdentity } from '../../services/TrackerIdentityService';
 import {
@@ -15,10 +15,14 @@ import { awaitServerIssueKey } from '../../services/tracker/awaitServerIssueKey'
 import { isLocalIssueKey, resolveDisplayIssueKey } from '../../../shared/localIssueKey';
 import { applyHeadlessBodyMarkdown, initializeHeadlessBodyMarkdown } from '../../services/MainBodyDocService';
 import { initialTrackerBodyCache } from '../../services/tracker/trackerBodySnapshot';
+import { writeTrackerBodyCacheVersion } from '../../services/tracker/trackerBodyCacheRetention';
+import { recordTypedPageBodySnapshot } from '../../services/tracker/typedPageBodyHistory';
 import { applyRelationshipFieldWrites } from '../../services/tracker/relationshipFieldWrite';
 import { pinCitedRevisions } from '../../services/tracker/citationPins';
-import { appendActivity } from '../../services/tracker/trackerActivity';
+import { appendActivity } from '../../services/tracker/trackerActivityTrailCap';
+import { pushSharedTrackerItem, sharedTrackerItemTooLarge, trackerItemTooLargeForRoom } from '../../services/tracker/trackerItemShareGate';
 import { assignLocalKeysToRows } from '../../services/tracker/localKeyAllocator';
+import { typeHasLocalNumbers } from '../../services/tracker/localNumberTypes';
 import { workspaceLocalKeyStore } from '../../services/tracker/workspaceLocalKeyStore';
 import { extractItemCustomFields } from '../../services/tracker/trackerRowCustomFields';
 import { nestRelationshipFieldsIntoCustomFields, readStoredFieldValue, writeStoredFieldValue } from '../../services/tracker/relationshipFieldStorage';
@@ -65,6 +69,7 @@ import {
 import { handleTrackerPublicationUpdate } from './trackerPublicationTool';
 import { prepareTrackerUpdateInput } from './trackerToolUpdateInput';
 import { handleGithubIssueOverlayCreate } from './githubIssueOverlayTool';
+import { handleGithubPrOverlayCreate } from './githubPrOverlayTool';
 import {
   bodyWriteFailure,
   DESTRUCTIVE_CONFIRM_PARAM_DESCRIPTION,
@@ -75,6 +80,7 @@ import {
   issueKeyStatus,
   localIssueKeyResponseMessage,
   TRACKER_TRACKS_EXPLANATION,
+  tooLargeToShareToolResult,
   type BodyWriteFailure,
   type McpToolResult,
 } from './trackerToolResult';
@@ -506,6 +512,22 @@ async function notifyTrackerItemUpdated(_workspacePath: string | undefined, item
   }
 }
 
+/**
+ * Re-read a session's linked tracker ids and broadcast them, so the renderer's
+ * session registry sees a link written outside the MCP tools (the panel's
+ * `tracker:link-session` IPC). Without it, the PR and issue panels could not
+ * find a session they had just linked until the app reloaded (NIM-7657).
+ */
+export async function broadcastSessionLinkedTrackers(sessionId: string): Promise<void> {
+  const { getDatabase } = await import("../../database/initialize");
+  const result = await getDatabase().query<any>(
+    `SELECT metadata FROM ai_sessions WHERE id = $1`,
+    [sessionId]
+  );
+  if (result.rows.length === 0) return;
+  await notifySessionLinkedTrackerChanged(sessionId, readLinkedTrackerItemIds(result.rows[0].metadata));
+}
+
 /** Broadcast session metadata update to all windows */
 async function notifySessionLinkedTrackerChanged(sessionId: string, linkedTrackerItemIds: string[]): Promise<void> {
   const { BrowserWindow } = await import("electron");
@@ -880,7 +902,7 @@ export const trackerToolSchemas = [
       properties: {
         schema: {
           type: "object",
-          description: "Full custom tracker type schema object to persist. Cannot target a built-in type — use `patch` for those.",
+          description: "Full custom tracker type schema object to persist. Cannot target a built-in type — use `patch` for those. A subtype sets `extends: <baseType>` and declares only what it adds: new fields, narrowed select options, or overridden displayName/icon/color/roles/tableView; everything else, including sharing, is inherited from the base.",
         },
         patch: {
           type: "object",
@@ -891,7 +913,12 @@ export const trackerToolSchemas = [
           type: "array",
           items: { type: "object" },
           description:
-            "Replace the project's PREDICATE REGISTRY: the declared vocabulary of relationship verbs that a field can bind to with `predicate: <id>`. Each entry is {id, label, inverseLabel?, subjectKinds: [type|'*'], valueShape: entity|text|boolean-assessment|quantity|select, direction: directed|symmetric, transitive?, qualifiers?}. A qualifier is {type: string|number|boolean|date|select|relationship|array, required?, itemType?, options?, targetTrackerTypes?} and its values ride on each relationship value under `qualifiers`. Replaces the whole registry, so omitting a predicate removes it; removals, narrowing `subjectKinds`, and making a qualifier required are destructive and need `confirmDestructive`. May be sent alone or alongside `schema`/`patch`, in which case the predicates are applied first. Persisted to .nimbalyst/predicates.yaml.",
+            "Merge entries into the project's PREDICATE REGISTRY: the named relations between typed pages. Each entry is {id, label, inverseLabel?, subjectKinds: [type|'*'], objectKinds?: [type|'*'], valueShape: entity|text|boolean-assessment|quantity|select, direction: directed|symmetric, transitive?}. A relation is `valueShape: entity` with `label` read from the linking page, `inverseLabel` read from the linked page, `subjectKinds` the linking page's types and `objectKinds` the linked page's types (subtypes count through `extends`). It is offered when one typed page links another, and stored on that body link as `rel=<id>`. No qualifiers; no generic relations such as 'related to'. MERGES BY ID: an entry replaces the predicate with the same id or is added; predicates you omit are kept. To delete, list ids in `removePredicates`. Removals and narrowing `subjectKinds` are destructive and need `confirmDestructive`. May be sent alone or alongside `schema`/`patch`; predicates are applied first. Persisted to .nimbalyst/predicates.yaml.",
+        },
+        removePredicates: {
+          type: "array",
+          items: { type: "string" },
+          description: "Predicate ids to delete from the registry. Destructive: requires `confirmDestructive`.",
         },
         fileName: {
           type: "string",
@@ -1899,6 +1926,19 @@ export async function handleTrackerCreate(
     );
     if (issueOverlayResult) return issueOverlayResult;
 
+    const prOverlayResult = await handleGithubPrOverlayCreate(
+      args,
+      workspacePath,
+      Boolean(sessionId && args.linkSession === true),
+      {
+        linkSession: (itemId) =>
+          handleTrackerLinkSession({ trackerId: itemId }, sessionId, workspacePath),
+        notifyAdded: (itemId) => notifyTrackerItemAdded(workspacePath, itemId),
+        notifyUpdated: (itemId) => notifyTrackerItemUpdated(workspacePath, itemId),
+      },
+    );
+    if (prOverlayResult) return prOverlayResult;
+
     const { getDatabase } = await import("../../database/initialize");
     const db = getDatabase();
 
@@ -2063,13 +2103,19 @@ export async function handleTrackerCreate(
       params: [id, args.type, typeTags, JSON.stringify(data), workspacePath, syncStatus, contentJson, originSource, originSourceRef, contentJson === null ? 0 : 1],
     }];
     if (contentJson !== null) creationStatements.push(initialTrackerBodyCache(id, contentJson));
+    const tooLarge = shouldSyncTrackerItem(sharingPolicy, data) ? trackerItemTooLargeForRoom(rowToTrackerItem({
+      id, type: args.type, type_tags: typeTags, data: JSON.stringify(data), workspace: workspacePath,
+      source: originSource, source_ref: originSourceRef, created: new Date(), updated: new Date(), last_indexed: new Date(),
+    })) : null;
+    if (tooLarge) return tooLargeToShareToolResult('tracker_create', tooLarge);
     await db.runTransaction(creationStatements);
+    if (descriptionText !== null) await recordTypedPageBodySnapshot(id, args.type, descriptionText);
 
     // Number the row before it is read back, so an agent-created item reports
     // its key in this tool's own result rather than only after the next list
     // sweep. Failure is not fatal -- an unnumbered item still works, and the
     // list will pick it up.
-    if (workspacePath) {
+    if (workspacePath && typeHasLocalNumbers(args.type)) {
       try {
         await assignLocalKeysToRows(db, workspaceLocalKeyStore, workspacePath, [id]);
       } catch (error) {
@@ -2161,6 +2207,8 @@ export async function handleTrackerCreate(
       data,
       globalRegistry.get(args.type)?.fields ?? [],
       new Date().toISOString(),
+      undefined,
+      descriptionText ?? undefined,
     );
 
     const createdRef = createdItem || { id };
@@ -2397,7 +2445,10 @@ export async function handleTrackerUpdate(
           }
         }
 
-        const validationResult = globalRegistry.validate(item.type, data);
+        const validationResult = scopeValidationToChanges(
+          globalRegistry.validate(item.type, data),
+          [...Object.keys(changes), ...Object.keys(fileUpdates)],
+        );
         if (!validationResult.valid) {
           return buildTrackerSchemaValidationError('tracker_update', item.type, validationResult.errors);
         }
@@ -2414,6 +2465,8 @@ export async function handleTrackerUpdate(
           });
         }
 
+        const tooLarge = row ? sharedTrackerItemTooLarge(rowToTrackerItem({ ...row, data: JSON.stringify(data) }), workspacePath) : null;
+        if (tooLarge) return tooLargeToShareToolResult('tracker_update', tooLarge);
         if (Object.keys(fileUpdates).length > 0) {
           await docService.updateTrackerItemInFile(publicTrackerId, fileUpdates);
         }
@@ -2457,21 +2510,10 @@ export async function handleTrackerUpdate(
         }
 
         if (row && workspacePath) {
-          const updateModel = globalRegistry.get(refreshedItem.type);
-          const sharingPolicy = getEffectiveTrackerSharingPolicy(workspacePath, refreshedItem.type, updateModel);
+          const sharingPolicy = getEffectiveTrackerSharingPolicy(workspacePath, refreshedItem.type, globalRegistry.get(refreshedItem.type));
           if (shouldSyncTrackerItem(sharingPolicy, refreshedItem)) {
-            if (isTrackerSyncActive(workspacePath)) {
-              try {
-                await syncTrackerItem(refreshedItem);
-              } catch (syncError) {
-                console.error('[MCP Server] tracker_update sync failed:', syncError);
-              }
-            } else {
-              await db.query(
-                `UPDATE tracker_items SET sync_status = 'pending' WHERE id = $1`,
-                [row.id]
-              );
-            }
+            const pushed = { ...refreshedItem, workspace: workspacePath };
+            await pushSharedTrackerItem(pushed, () => db.query(`UPDATE tracker_items SET sync_status = 'pending' WHERE id = $1`, [row!.id]), '[MCP Server] tracker_update');
           }
         }
 
@@ -2658,7 +2700,13 @@ export async function handleTrackerUpdate(
       }
       await pinCitedRevisions(db, row.workspace, row.id, data, globalRegistry.get(row.type)?.fields ?? []);
 
-      const validationResult = globalRegistry.validate(row.type, data);
+      // A new type's schema applies to every field; otherwise the update answers
+      // only for what it writes, so an item that predates a required field can
+      // still be archived or edited.
+      const wholeItem = globalRegistry.validate(row.type, data);
+      const validationResult = primaryTypeChanged
+        ? wholeItem
+        : scopeValidationToChanges(wholeItem, [...Object.keys(changes), ...explicitlyWrittenFields, ...explicitlyUnsetFields]);
       if (!validationResult.valid) {
         return buildTrackerSchemaValidationError('tracker_update', row.type, validationResult.errors);
       }
@@ -2705,6 +2753,8 @@ export async function handleTrackerUpdate(
         });
       }
 
+      const tooLarge = sharedTrackerItemTooLarge(rowToTrackerItem({ ...row, data: JSON.stringify(data) }), workspacePath);
+      if (tooLarge) return tooLargeToShareToolResult('tracker_update', tooLarge);
       if (primaryTypeChanged) {
         await db.query(
           `UPDATE tracker_items SET type = $1 WHERE id = $2`,
@@ -2753,14 +2803,12 @@ export async function handleTrackerUpdate(
         );
         const newBodyVersion = Number(bumpResult.rows[0]?.body_version ?? 0);
         if (newBodyVersion > 0) {
-          await db.query(
-            `INSERT INTO tracker_body_cache (item_id, body_version, content, cached_at)
-             VALUES ($1, $2, $3, NOW())
-             ON CONFLICT (item_id, body_version) DO NOTHING`,
-            [row.id, newBodyVersion, contentJson]
-          );
+          await writeTrackerBodyCacheVersion(db, row.id, newBodyVersion, contentJson);
         }
         localSnapshotStored = true;
+        // This write bypasses updateTrackerItemContent, which carries the
+        // recorder for every other body save; keep the replaced body too.
+        await recordTypedPageBodySnapshot(row.id, row.type, normalizedContent, { replaced: row.content });
 
         if (workspacePath) {
           try {
@@ -2830,21 +2878,10 @@ export async function handleTrackerUpdate(
       const refreshedRow = await resolveTrackerRowByReference(db, row.id, workspacePath);
       const effectiveWorkspacePath = refreshedRow?.workspace || workspacePath;
       if (refreshedRow && effectiveWorkspacePath) {
-        const updateModel = globalRegistry.get(refreshedRow.type);
-        const sharingPolicy = getEffectiveTrackerSharingPolicy(effectiveWorkspacePath, refreshedRow.type, updateModel);
-        if (shouldSyncTrackerItem(sharingPolicy, rowToTrackerItem(refreshedRow))) {
-          if (isTrackerSyncActive(effectiveWorkspacePath)) {
-            try {
-              await syncTrackerItem(rowToTrackerItem(refreshedRow));
-            } catch (syncError) {
-              console.error('[MCP Server] tracker_update sync failed:', syncError);
-            }
-          } else {
-            await db.query(
-              `UPDATE tracker_items SET sync_status = 'pending' WHERE id = $1`,
-              [row.id]
-            );
-          }
+        const sharingPolicy = getEffectiveTrackerSharingPolicy(effectiveWorkspacePath, refreshedRow.type, globalRegistry.get(refreshedRow.type));
+        const refreshedItem = rowToTrackerItem(refreshedRow);
+        if (shouldSyncTrackerItem(sharingPolicy, refreshedItem)) {
+          await pushSharedTrackerItem({ ...refreshedItem, workspace: effectiveWorkspacePath },() => db.query(`UPDATE tracker_items SET sync_status = 'pending' WHERE id = $1`, [row.id]), '[MCP Server] tracker_update');
         }
       }
       // Defect A (NIM-1305): materialize inverse relationship fields on target
@@ -2899,6 +2936,8 @@ export async function handleTrackerUpdate(
         data,
         globalRegistry.get(row.type)?.fields ?? [],
         new Date().toISOString(),
+        undefined,
+        args.description !== undefined ? args.description.replace(/\\n/g, '\n') : undefined,
       );
 
       const updateSummaryParts: string[] = [];
@@ -3385,6 +3424,8 @@ export async function handleTrackerAddComment(
     data.lastModifiedBy = authorIdentity;
     appendActivity(data, authorIdentity, 'commented');
 
+    const tooLarge = sharedTrackerItemTooLarge(rowToTrackerItem({ ...row, data: JSON.stringify(data) }), workspacePath);
+    if (tooLarge) return tooLargeToShareToolResult('tracker_add_comment', tooLarge);
     await db.query(
       `UPDATE tracker_items SET data = $1, updated = NOW() WHERE id = $2`,
       [JSON.stringify(data), row.id]

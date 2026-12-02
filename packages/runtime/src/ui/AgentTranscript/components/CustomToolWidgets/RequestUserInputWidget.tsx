@@ -58,7 +58,9 @@ import {
   fieldDraftValid,
   seedDraft,
   decidePriming,
+  parseRequestUserInputResult,
 } from './requestUserInputFieldLogic';
+import { erroredQuestionOutcome } from './askUserQuestionResult';
 import type {
   RequestUserInputAnswer,
   RequestUserInputArgs,
@@ -114,71 +116,6 @@ function parseArgs(args: any): RequestUserInputArgs | null {
     );
   }
   return { ...args, fields: validFields } as RequestUserInputArgs;
-}
-
-interface ParsedResult {
-  cancelled: boolean;
-  answers: Record<string, RequestUserInputAnswer>;
-}
-
-function parseResult(result: unknown): ParsedResult | null {
-  if (result === undefined || result === null || result === '') return null;
-  return parseFromUnknown(result);
-}
-
-function parseFromUnknown(value: unknown): ParsedResult | null {
-  if (value === undefined || value === null) return null;
-
-  if (typeof value === 'string') {
-    try {
-      return parseFromUnknown(JSON.parse(value));
-    } catch {
-      const lower = value.toLowerCase();
-      if (lower.includes('cancelled') || lower.includes('canceled')) {
-        return { cancelled: true, answers: {} };
-      }
-      return null;
-    }
-  }
-
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (item && typeof item === 'object' && (item as any).type === 'text' && typeof (item as any).text === 'string') {
-        const nested = parseFromUnknown((item as any).text);
-        if (nested) return nested;
-      }
-    }
-    return null;
-  }
-
-  if (typeof value !== 'object') return null;
-
-  const record = value as Record<string, unknown>;
-
-  if (record.cancelled === true || record.canceled === true) {
-    return {
-      cancelled: true,
-      answers: typeof record.answers === 'object' && record.answers !== null
-        ? (record.answers as Record<string, RequestUserInputAnswer>)
-        : {},
-    };
-  }
-
-  if (record.answers && typeof record.answers === 'object' && !Array.isArray(record.answers)) {
-    return {
-      cancelled: false,
-      answers: record.answers as Record<string, RequestUserInputAnswer>,
-    };
-  }
-
-  for (const key of ['result', 'content', 'text']) {
-    if (record[key] !== undefined) {
-      const nested = parseFromUnknown(record[key]);
-      if (nested) return nested;
-    }
-  }
-
-  return null;
 }
 
 // ============================================================
@@ -809,7 +746,7 @@ function FieldCard({
 // Main widget component
 // ============================================================
 
-export const RequestUserInputWidget: React.FC<CustomToolWidgetProps> = ({ message, sessionId }) => {
+export const RequestUserInputWidget: React.FC<CustomToolWidgetProps> = ({ message, sessionId, superseded }) => {
   const toolCall = message.toolCall;
   const promptId = toolCall?.providerToolCallId || '';
 
@@ -824,9 +761,22 @@ export const RequestUserInputWidget: React.FC<CustomToolWidgetProps> = ({ messag
   const args = parseArgs(toolCall.arguments);
 
   const rawResult = toolCall.result;
-  const parsedResult = useMemo(() => parseResult(rawResult), [rawResult]);
-  const isCompleted = parsedResult !== null;
-  const isCancelled = parsedResult?.cancelled === true;
+  // An errored result is never read for answers (#1577); see erroredQuestionOutcome.
+  const errored = useMemo(
+    () => erroredQuestionOutcome(toolCall),
+    [toolCall.isError, toolCall.status, rawResult],
+  );
+  const parsedResult = useMemo(() => {
+    if (!errored) return parseRequestUserInputResult(rawResult);
+    return errored.kind === 'cancelled' ? { cancelled: true, reason: errored.reason, answers: {} } : null;
+  }, [errored, rawResult]);
+  // The user sent a new message instead of answering. Older transcripts have
+  // no durable result for this, so the transcript also passes `superseded`.
+  // The call failed before reaching the user (e.g. a PreToolUse hook denied
+  // it, #1577). No prompt is pending behind it, so it must never be answerable.
+  const isBlocked = errored?.kind === 'blocked';
+  const isSkipped = parsedResult?.reason === 'superseded' || (parsedResult === null && !isBlocked && superseded === true);
+  const isCompleted = parsedResult !== null || isSkipped || isBlocked;
   const isPending = !isCompleted;
 
   const [draft, setDraft] = useAtom(requestUserInputDraftAtom(promptId));
@@ -899,19 +849,55 @@ export const RequestUserInputWidget: React.FC<CustomToolWidgetProps> = ({ messag
 
   if (!args) return null;
 
-  const displayResult = localResult || (isCompleted && parsedResult ? parsedResult : null);
+  if (isBlocked) {
+    const reason = errored?.kind === 'blocked' ? errored.reason : '';
+    return (
+      <div
+        data-testid="request-user-input-widget"
+        data-state="blocked"
+        className="request-user-input-widget rounded-lg bg-nim-secondary border border-nim overflow-hidden opacity-85"
+      >
+        <div className="flex items-center gap-2 py-3 px-4 border-b border-nim bg-nim-tertiary">
+          <RequestUserInputIcon />
+          <span className="text-sm font-semibold text-nim flex-1">{args.title || 'Input Blocked'}</span>
+          <span
+            data-testid="request-user-input-blocked"
+            className="flex items-center gap-1 text-xs font-medium text-nim-muted py-1 px-2 bg-nim-tertiary rounded-full"
+          >
+            Blocked
+          </span>
+        </div>
+        {reason && (
+          <div className="p-3">
+            <div
+              data-testid="request-user-input-blocked-reason"
+              className="request-user-input-blocked-reason text-xs text-nim-muted italic select-text"
+            >
+              {reason}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const displayResult = localResult
+    || (isSkipped ? { cancelled: true, answers: {} } : isCompleted && parsedResult ? parsedResult : null);
   const displayCancelled = displayResult?.cancelled === true;
+  const displaySkipped = !localResult && isSkipped;
 
   const voiceHint = computeVoiceHint(args);
 
   // ---- Completed state ----
   if (displayResult || hasResponded) {
-    const statusText = displayCancelled ? 'Input Cancelled' : 'Input Submitted';
+    const statusText = displaySkipped
+      ? 'Input Skipped'
+      : displayCancelled ? 'Input Cancelled' : 'Input Submitted';
 
     return (
       <div
         data-testid="request-user-input-widget"
-        data-state={displayCancelled ? 'cancelled' : 'completed'}
+        data-state={displaySkipped ? 'skipped' : displayCancelled ? 'cancelled' : 'completed'}
         className="request-user-input-widget rounded-lg bg-nim-secondary border border-nim overflow-hidden opacity-85"
       >
         <div className="flex items-center gap-2 py-3 px-4 border-b border-nim bg-nim-tertiary">
@@ -928,7 +914,15 @@ export const RequestUserInputWidget: React.FC<CustomToolWidgetProps> = ({ messag
               Submitted
             </span>
           )}
-          {displayCancelled && (
+          {displaySkipped && (
+            <span
+              data-testid="request-user-input-skipped"
+              className="flex items-center gap-1 text-xs font-medium text-nim-muted py-1 px-2 bg-nim-tertiary rounded-full"
+            >
+              Skipped
+            </span>
+          )}
+          {displayCancelled && !displaySkipped && (
             <span
               data-testid="request-user-input-cancelled"
               className="flex items-center gap-1 text-xs font-medium text-nim-muted py-1 px-2 bg-nim-tertiary rounded-full"
@@ -942,7 +936,20 @@ export const RequestUserInputWidget: React.FC<CustomToolWidgetProps> = ({ messag
         </div>
         <div className="p-3 flex flex-col gap-2">
           {args.intro && <div className="text-sm text-nim-muted">{args.intro}</div>}
-          <CompletedSummary fields={args.fields} answers={displayResult?.answers ?? {}} cancelled={displayCancelled} />
+          {displaySkipped && (
+            <div
+              data-testid="request-user-input-skipped-note"
+              className="request-user-input-skipped-note text-xs text-nim-muted italic select-text"
+            >
+              You sent a new message instead of answering.
+            </div>
+          )}
+          <CompletedSummary
+            fields={args.fields}
+            answers={displayResult?.answers ?? {}}
+            cancelled={displayCancelled && !displaySkipped}
+            skipped={displaySkipped}
+          />
         </div>
       </div>
     );
@@ -1050,10 +1057,13 @@ function CompletedSummary({
   fields,
   answers,
   cancelled,
+  skipped,
 }: {
   fields: RequestUserInputField[];
   answers: Record<string, RequestUserInputAnswer>;
   cancelled: boolean;
+  /** Show what was asked, with no answer line. */
+  skipped: boolean;
 }) {
   if (cancelled) {
     return <div className="text-xs text-nim-muted italic">User cancelled the request.</div>;
@@ -1067,7 +1077,7 @@ function CompletedSummary({
             <div className="text-[0.6875rem] font-semibold uppercase tracking-wide text-nim-primary mb-1">
               {field.label}
             </div>
-            <SummaryAnswer field={field} answer={ans} />
+            {!skipped && <SummaryAnswer field={field} answer={ans} />}
           </div>
         );
       })}

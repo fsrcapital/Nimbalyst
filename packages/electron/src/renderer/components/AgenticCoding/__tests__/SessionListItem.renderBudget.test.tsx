@@ -19,10 +19,11 @@ import { measureRenders } from '../../../devtools/renderBudget';
 
 import React from 'react';
 import { Provider, createStore } from 'jotai';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionListItem } from '../SessionListItem';
+import { SessionTree } from '../SessionTree';
 import {
   sessionLastActivityAtom,
   sessionUnreadAtom,
@@ -62,6 +63,35 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('session list render budget', () => {
+  it('updates the keepalive indicator when only its policy changes', () => {
+    const at = 1_700_000_000_000;
+    const row = (enabled: boolean, nextAt?: number) => (
+      <SessionListItem
+        id="keepalive"
+        title="Keepalive session"
+        createdAt={at}
+        updatedAt={at}
+        isActive={false}
+        onClick={() => {}}
+        cacheWarmEnabled={enabled}
+        cacheWarmNextAt={nextAt}
+      />
+    );
+    const { rerender } = render(row(false));
+    const indicator = () => screen.getByRole('img', { name: 'Keep Warm Enabled' });
+
+    const firstRefresh = at + 50 * 60 * 1000;
+    rerender(row(true, firstRefresh));
+    const firstTitle = indicator().title;
+    expect(firstTitle).toContain('Next refresh around');
+
+    rerender(row(true, firstRefresh + 50 * 60 * 1000));
+    expect(indicator().title).not.toBe(firstTitle);
+
+    rerender(row(false));
+    expect(screen.queryByRole('img', { name: 'Keep Warm Enabled' })).toBeNull();
+  });
+
   it('repaints one row when one session streams, not the list', async () => {
     const store = createStore();
     render(<Provider store={store}><SessionList /></Provider>);
@@ -103,6 +133,27 @@ describe('session list render budget', () => {
     });
 
     expect(budget.totalRenders, budget.report()).toBe(0);
+  });
+
+  it('does not repaint tree rows when the session history re-renders with fresh handlers', async () => {
+    const store = createStore();
+    const at = 1_700_000_000_000;
+    const sessions = [
+      { id: 'parent', title: 'Parent', createdAt: at, updatedAt: at },
+      { id: 'child-1', title: 'Child 1', createdAt: at, updatedAt: at, parentSessionId: 'parent' },
+      { id: 'child-2', title: 'Child 2', createdAt: at, updatedAt: at, parentSessionId: 'parent' },
+    ] as any[];
+    // SessionHistory passes plain (non-useCallback) handlers, so every list
+    // render hands each row new functions and used to rebuild its chevron JSX.
+    const tree = () => <Provider store={store}><SessionTree sessions={sessions} activeSessionId="child-1" onSessionSelect={() => {}} onSessionDelete={() => {}} /></Provider>;
+    const { rerender } = render(tree());
+    await act(async () => { await Promise.resolve(); });
+
+    const budget = await measureRenders(async () => {
+      await act(async () => { rerender(tree()); });
+    });
+
+    expect(budget.rendersOf('SessionListItem'), budget.report()).toBe(0);
   });
 
   it('costs the same for one streaming session whether the list has 5 rows or 50', async () => {

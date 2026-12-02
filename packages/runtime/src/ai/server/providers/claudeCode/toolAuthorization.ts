@@ -1,6 +1,7 @@
 import { getPatternDisplayName } from '../../types';
-import { buildToolDescription, generateToolPattern } from '../../permissions/toolPermissionHelpers';
-import { constrainPermissionResponse, permissionPromptHints, type PermissionPromptHints } from '../../permissions/permissionPromptPolicy';
+import { buildToolDescription, generateToolPattern, getCommandDescription } from '../../permissions/toolPermissionHelpers';
+import { constrainPermissionResponse, isHookAsk, permissionPromptHints, type PermissionPromptHints, type UserDecisionRequirement } from '../../permissions/permissionPromptPolicy';
+import { hasShellChainingOperators, splitOnShellOperators, stripHeredocs } from '../../permissions/BashCommandAnalyzer';
 
 export type ToolAuthorizationDecision = {
   behavior: 'allow' | 'deny';
@@ -12,6 +13,8 @@ export interface ToolPermissionOptions extends PermissionPromptHints {
   signal: AbortSignal;
   suggestions?: any[];
   toolUseID?: string;
+  /** The SDK's reason this call reached canUseTool; 'hook' means a PreToolUse hook returned "ask". */
+  decisionReasonType?: string;
 }
 
 interface ServicePermissionDeps {
@@ -31,6 +34,7 @@ interface ServicePermissionDeps {
     warnings?: string[];
     signal: AbortSignal;
     teammateName?: string;
+    requiresUserDecision?: UserDecisionRequirement;
   }) => Promise<{ decision: 'allow' | 'deny' }>;
 }
 
@@ -42,6 +46,89 @@ interface ServicePermissionParams {
   workspacePath: string;
   permissionsPath: string | undefined;
   teammateName: string | undefined;
+  warnings?: string[];
+  /** Auto mode escalated this call (classifier or a hook "ask"); skip the bypass-all shortcut. */
+  requiresUserDecision?: boolean;
+}
+
+export const COMPOUND_PART_WARNING = 'This is part of a compound command - each part is checked separately';
+
+interface CompoundBashDeps {
+  /** True when the sub-command's pattern is approved this session or in settings */
+  isPartPreApproved: (pattern: string) => Promise<boolean>;
+  /** Run the normal permission prompt for one sub-command */
+  authorizePart: (partInput: any, warnings: string[]) => Promise<ToolAuthorizationDecision>;
+  logSecurity: (message: string, data?: Record<string, unknown>) => void;
+}
+
+/**
+ * Build the pre-approval check for compound sub-commands. Session approvals
+ * live in more than one place: the fallback prompt records them on the
+ * provider, ToolPermissionService records them on itself. Both must count,
+ * or a part approved for the session prompts again on the next command.
+ */
+export function createCompoundPartPreApprovalCheck(
+  getSessionApprovedPatternSets: () => Array<Set<string> | undefined>,
+  settingsChecker: ((workspacePath: string, pattern: string) => Promise<boolean>) | undefined,
+  workspacePath: string | undefined
+): (pattern: string) => Promise<boolean> {
+  return async (pattern) =>
+    getSessionApprovedPatternSets().some(set => set?.has(pattern)) ||
+    (!!workspacePath && !!settingsChecker && await settingsChecker(workspacePath, pattern));
+}
+
+/**
+ * Authorize a compound Bash command (&&, ||, ;) one sub-command at a time.
+ *
+ * This runs from canUseTool, which the SDK calls only after it has combined
+ * every PreToolUse hook's decision and applied its own allow rules (which
+ * already match each sub-command independently). A command that a user's
+ * PreToolUse hook allowed therefore never gets here. It used to run inside
+ * Nimbalyst's own PreToolUse hook, where it prompted in parallel with, and
+ * regardless of, the user's hooks.
+ *
+ * Sub-commands approved this session or in settings pass silently; each
+ * remaining one gets its own prompt, so "Session"/"Always" save a rule for
+ * that sub-command rather than for the whole compound string.
+ *
+ * Returns null when the command is not compound, when it has a newline
+ * outside a heredoc (shell-quote reads newlines as whitespace, so splitting
+ * would glue two commands together), or when a PreToolUse hook asked about it
+ * (the hook asked about the whole command, and parts approved earlier must not
+ * answer it, #1741); the caller then prompts for the whole command.
+ */
+export async function authorizeCompoundBashCommand(
+  deps: CompoundBashDeps,
+  input: any,
+  options?: { decisionReasonType?: string }
+): Promise<ToolAuthorizationDecision | null> {
+  const command = typeof input?.command === 'string' ? input.command : '';
+  if (!hasShellChainingOperators(command) || isHookAsk(options)) {
+    return null;
+  }
+  if (stripHeredocs(command).trim().includes('\n')) {
+    deps.logSecurity('[canUseTool] Multi-line compound command, prompting for the whole command');
+    return null;
+  }
+
+  for (const subCommand of splitOnShellOperators(command)) {
+    const pattern = generateToolPattern('Bash', { command: subCommand });
+    if (await deps.isPartPreApproved(pattern)) {
+      deps.logSecurity('[canUseTool] Compound sub-command already approved:', { subCommand: subCommand.slice(0, 50), pattern });
+      continue;
+    }
+
+    deps.logSecurity('[canUseTool] Compound sub-command needs approval:', { subCommand: subCommand.slice(0, 50), pattern });
+    const decision = await deps.authorizePart({ ...input, command: subCommand }, [COMPOUND_PART_WARNING]);
+    if (decision.behavior !== 'allow') {
+      return {
+        behavior: 'deny',
+        message: decision.message || `Command denied: ${subCommand.slice(0, 50)}`
+      };
+    }
+  }
+
+  return { behavior: 'allow', updatedInput: input };
 }
 
 export async function handleToolPermissionWithService(
@@ -55,7 +142,9 @@ export async function handleToolPermissionWithService(
     sessionId,
     workspacePath,
     permissionsPath,
-    teammateName
+    teammateName,
+    warnings = [],
+    requiresUserDecision,
   } = params;
 
   try {
@@ -64,6 +153,8 @@ export async function handleToolPermissionWithService(
     const toolDescription = buildToolDescription(toolName, input);
     const isDestructive = ['Write', 'Edit', 'MultiEdit', 'Bash'].includes(toolName);
     const patternDisplay = getPatternDisplayName(pattern);
+    const userDecision: UserDecisionRequirement | undefined =
+      isHookAsk(options) ? 'hook-ask' : requiresUserDecision ? 'escalated' : undefined;
 
     deps.logSecurity('[canUseTool] Requesting permission via ToolPermissionService:', {
       toolName,
@@ -82,10 +173,11 @@ export async function handleToolPermissionWithService(
           requestId,
           toolName,
           rawCommand: toolName === 'Bash' ? input?.command || '' : toolDescription,
+          description: getCommandDescription(toolName, input),
           pattern,
           patternDisplayName: patternDisplay,
           isDestructive,
-          warnings: [],
+          warnings,
           workspacePath,
           ...(teammateName && { teammateName }),
         }
@@ -104,9 +196,10 @@ export async function handleToolPermissionWithService(
       patternDisplayName: patternDisplay,
       toolDescription,
       isDestructive,
-      warnings: [],
+      warnings,
       signal: options.signal,
       teammateName,
+      ...(userDecision && { requiresUserDecision: userDecision }),
     });
 
     if (response.decision === 'allow') {
@@ -154,20 +247,23 @@ interface FallbackPermissionParams {
   options: ToolPermissionOptions;
   sessionId: string | undefined;
   workspacePath: string | undefined;
+  warnings?: string[];
 }
 
 export async function handleToolPermissionFallback(
   deps: FallbackPermissionDeps,
   params: FallbackPermissionParams
 ): Promise<ToolAuthorizationDecision> {
-  const { toolName, input, options, sessionId, workspacePath } = params;
+  const { toolName, input, options, sessionId, workspacePath, warnings = [] } = params;
 
   const pattern = generateToolPattern(toolName, input);
-  if (deps.permissions.sessionApprovedPatterns.has(pattern)) {
+  // A PreToolUse hook "ask" is answered by the user every time, never by a Session approval (#1741)
+  const hookAsked = isHookAsk(options);
+  if (!hookAsked && deps.permissions.sessionApprovedPatterns.has(pattern)) {
     deps.logSecurity('[canUseTool] Pattern already approved this session:', { pattern, toolName });
     return { behavior: 'allow', updatedInput: input };
   }
-  if (toolName === 'WebFetch' && deps.permissions.sessionApprovedPatterns.has('WebFetch')) {
+  if (!hookAsked && toolName === 'WebFetch' && deps.permissions.sessionApprovedPatterns.has('WebFetch')) {
     deps.logSecurity('[canUseTool] WebFetch wildcard approved this session:', { toolName });
     return { behavior: 'allow', updatedInput: input };
   }
@@ -196,10 +292,11 @@ export async function handleToolPermissionFallback(
           requestId,
           toolName,
           rawCommand,
+          description: getCommandDescription(toolName, input),
           pattern,
           patternDisplayName: patternDisplay,
           isDestructive,
-          warnings: [],
+          warnings,
           workspacePath,
         }
       })
@@ -224,7 +321,7 @@ export async function handleToolPermissionFallback(
       reason: 'Tool requires user approval',
       isDestructive,
       isRisky: toolName === 'Bash',
-      warnings: [],
+      warnings,
       outsidePaths: [],
       sensitivePaths: [],
     }],

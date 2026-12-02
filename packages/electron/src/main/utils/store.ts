@@ -1,3 +1,4 @@
+import type { StoredProjectAppearance } from '../../shared/projectAppearance';
 import { normalizeAIProviderOverrides } from './normalizeAIProviderOverrides';
 export { normalizeAIProviderOverrides } from './normalizeAIProviderOverrides';
 import { getProviderCredentials, subscribeProviderCredentialChanges } from '../services/credentials/providerCredentials';
@@ -9,7 +10,12 @@ import * as path from 'path';
 import { RecentItem, SessionState, SessionWindow } from '../types';
 import { logger } from './logger';
 import { type EffortLevel, type ThinkingMode, parseEffortLevel, parseThinkingMode } from '@nimbalyst/runtime/ai/server/effortLevels';
-import type { FleetStatusStyle, IslandDisplayPreference } from '../../shared/menuBarIsland';
+import {
+  clampIslandPanelSize,
+  type FleetStatusStyle,
+  type IslandDisplayPreference,
+  type IslandPanelSize,
+} from '../../shared/menuBarIsland';
 import type { OnboardingConfig } from '../../shared/types/workspace';
 import { DEFAULT_ONBOARDING_CONFIG } from '../../shared/types/workspace';
 import { AlphaFeatureTag, getDefaultAlphaFeatures, ALPHA_FEATURES } from '../../shared/alphaFeatures';
@@ -23,6 +29,7 @@ import {
 import { normalizeCodexProviderConfig, omitModelsField } from '@nimbalyst/runtime/ai/server/utils/modelConfigUtils';
 import { normalizeWebAppAccessConfig, type WebAppAccessConfig } from '../services/WebAppAccess';
 import { planWorkstreamStatePrune } from './workstreamStatePrune';
+import type { WorktreeDefaultBaseSetting } from '../services/worktreeBaseBranch';
 import type { OpenCodeModelCatalogCache } from '@nimbalyst/runtime/ai/server';
 
 // Theme can be a built-in theme or an extension theme ID (format: "extensionId:themeId")
@@ -72,19 +79,39 @@ export interface DatabaseMaintenanceSettings {
   backupIntervalHours: number;
   /**
    * Days of tool output to keep at full fidelity. Older tool results are
-   * rewritten to a placeholder. 0 disables the pass entirely. User prompts and
-   * agent text are never affected at any setting.
+   * rewritten to a placeholder by a daily background pass. 0 disables the pass
+   * entirely. User prompts and agent text are never affected at any setting.
    */
   toolOutputRetentionDays: number;
+}
+
+/**
+ * What is actually persisted under `databaseMaintenance`. Internal fields stay
+ * out of `DatabaseMaintenanceSettings`, which is the IPC shape.
+ */
+interface StoredDatabaseMaintenance extends Partial<DatabaseMaintenanceSettings> {
+  /**
+   * True only once a patch explicitly carried `toolOutputRetentionDays`. The
+   * setter persists the whole merged object, so every install that ever
+   * changed a backup option also stored the old default of 0 -- a stored 0
+   * without this flag is not a user choice and reads as the current default.
+   */
+  toolOutputRetentionDaysUserSet?: boolean;
+  /**
+   * Resume cursor for the scheduled retention pass; see `RetentionResult.lastId`.
+   * Stored under a new key since NIM-7735: the cursor kept under
+   * `toolOutputRetentionCursor` could sit far past rows the pass never
+   * examined, so that value is ignored and the pass walks once from the start.
+   */
+  toolOutputRetentionResumeId?: number;
 }
 
 export const DEFAULT_DATABASE_MAINTENANCE: DatabaseMaintenanceSettings = {
   backupCopiesKept: 2,
   backupIntervalHours: 12,
-  // Opt-in for now: the pass is destructive and irreversible, so it ships
-  // behind an explicit action in the database dashboard before it becomes a
-  // default. See the rollout in the storage plan.
-  toolOutputRetentionDays: 0,
+  // Without a default, tool output grew without bound (gigabytes on heavy
+  // installs). VACUUM stays an explicit user step; this only frees pages.
+  toolOutputRetentionDays: 30,
 };
 
 export interface PersistedWebPushSubscription {
@@ -105,6 +132,8 @@ export type TrayStripStyle = FleetStatusStyle;
 
 interface AppStoreSchema {
   mobileSettingsVersion?: number;
+  /** Withheld transcripts still owed to personal sync; see services/sync/transcriptBackfill.ts. */
+  transcriptBackfill?: { projects?: string[]; sessions?: string[] };
   theme: AppTheme;
   themeIsDark?: boolean; // Whether the current theme is dark (used for extension themes)
   // The active theme's resolved --nim-bg, reported by the renderer once it has
@@ -130,7 +159,7 @@ interface AppStoreSchema {
   completedSessionsWithTools?: number;
   // Local database maintenance. Each backup generation is a FULL copy of the
   // database, so `copiesKept` is a direct multiplier on disk usage (#1248).
-  databaseMaintenance?: DatabaseMaintenanceSettings;
+  databaseMaintenance?: StoredDatabaseMaintenance;
   // Sound notifications
   completionSoundEnabled?: boolean;
   completionSoundType?: CompletionSoundType;
@@ -313,6 +342,9 @@ interface AppStoreSchema {
   // primary display, which is also the fallback when this names a monitor that
   // is no longer connected.
   islandDisplay?: IslandDisplayPreference;
+  // Size of the menu bar island's expanded panel, set by dragging its edges.
+  // Absent means the default size.
+  islandPanelSize?: IslandPanelSize;
   // Advanced: V8 heap memory limit in MB (default: 4096 = 4GB)
   // Increase if you experience OOM crashes with large sessions
   maxHeapSizeMB?: number;
@@ -491,6 +523,7 @@ export interface SessionHistoryLayout {
   collapsed: boolean;
   collapsedGroups: string[];
   sortOrder?: 'updated' | 'created';
+  compactRows?: boolean;
 }
 
 /**
@@ -556,6 +589,8 @@ export interface WorkspaceState {
   remoteSessionDrafts?: Record<string, { text: string; options?: import("@nimbalyst/runtime/sync/types").RemoteTurnOptions; attachments: import("@nimbalyst/runtime/ai/server/types").ChatAttachment[] }>;
   /** Explicit Cloudflare choices for this project; authentication stays in Wrangler. */
   cloudflareSandboxSelection?: { profileName: string; accountId: string | null };
+  /** When the Personal Home page was seeded; set once so a removed Home stays removed. */
+  personalPagesHomeSeededAt?: number;
   workspacePath: string;
   /**
    * Additional top-level folders attached to this workspace, as absolute paths.
@@ -611,6 +646,8 @@ export interface WorkspaceState {
     // Stable first-class folder id most recently used. Null means Team root.
     lastSharedFolderId?: string | null;
   };
+  /** Pages-mode sidebar sections the user collapsed or expanded; unset = default. */
+  pagesSidebarCollapsed?: { team?: boolean; personal?: boolean };
   collabPendingUpdates?: Record<string, {
     mergedUpdateBase64: string;
     updatedAt: number;
@@ -680,6 +717,7 @@ export interface WorkspaceState {
   // within the org when the workspace was added to one that already existed;
   // absent means the org's primary project.
   localOrgBinding?: { orgId: string; teamProjectId?: string };
+  projectAppearance?: StoredProjectAppearance;
   // Hidden gutter buttons (navigation sidebar)
   hiddenGutterButtons?: string[];
   // Tracker automation override for this project (undefined fields inherit from global)
@@ -690,6 +728,9 @@ export interface WorkspaceState {
   // PR review: gh CLI account login override for this project. When set, it
   // wins over the global AppStoreSchema.prReviewDefaultGhAccount.
   prReviewGhAccountOverride?: string;
+  // Default base for new worktrees created without an explicit base (#1958).
+  // Unset means 'remote-default'. See services/worktreeBaseBranch.ts.
+  worktreeDefaultBase?: WorktreeDefaultBaseSetting;
   // Privileged extension capability grants scoped to this workspace.
   // Global-scope grants live on AppStoreSchema.extensionPermissionGrantsGlobal.
   // See packages/electron/src/main/extensions/permissionGrantStore.ts for the
@@ -902,11 +943,14 @@ function workspaceKey(workspacePath: string): string {
 export const MAX_ATTACHED_FOLDERS = 8;
 
 /**
- * Normalize a root path the same way `workspaceKey` does, so the primary root
- * and an attached folder that differ only by a trailing slash compare equal.
+ * Compare attachment paths without a trailing separator while preserving
+ * filesystem roots such as / and C:\.
  */
 function normalizeRootPath(rootPath: string): string {
-  return path.normalize(rootPath).replace(/\/+$/, '');
+  const normalized = path.normalize(rootPath);
+  return normalized !== path.parse(normalized).root && normalized.endsWith(path.sep)
+    ? normalized.slice(0, -1)
+    : normalized;
 }
 
 /**
@@ -980,6 +1024,7 @@ function createDefaultWorkspaceState(workspacePath: string): WorkspaceState {
     agenticCodingWindowState: undefined,
     activeMode: undefined,
     sidebarWidth: 240,
+    projectAppearance: {},
     recentDocuments: [],
     tabs: { ...DEFAULT_TAB_MANAGER_STATE },
     agenticTabs: undefined,
@@ -999,6 +1044,7 @@ function createDefaultWorkspaceState(workspacePath: string): WorkspaceState {
       expandedFolders: [],
       customFolders: [],
     },
+    pagesSidebarCollapsed: undefined,
     collabPendingUpdates: {},
     trackerSharingMigration: undefined,
     trackerSharingMigrationSeenAt: undefined,
@@ -1133,26 +1179,46 @@ export const store = {
  * these fields for every existing install, so each one is defaulted
  * individually rather than trusting the stored object to be complete.
  */
+function getStoredDatabaseMaintenance(): StoredDatabaseMaintenance | undefined {
+  return getAppStore().get('databaseMaintenance') as StoredDatabaseMaintenance | undefined;
+}
+
 export function getDatabaseMaintenanceSettings(): DatabaseMaintenanceSettings {
-  const stored = getAppStore().get('databaseMaintenance') as
-    | Partial<DatabaseMaintenanceSettings>
-    | undefined;
+  const stored = getStoredDatabaseMaintenance();
   return {
     backupCopiesKept:
       stored?.backupCopiesKept ?? DEFAULT_DATABASE_MAINTENANCE.backupCopiesKept,
     backupIntervalHours:
       stored?.backupIntervalHours ?? DEFAULT_DATABASE_MAINTENANCE.backupIntervalHours,
-    toolOutputRetentionDays:
-      stored?.toolOutputRetentionDays ?? DEFAULT_DATABASE_MAINTENANCE.toolOutputRetentionDays,
+    toolOutputRetentionDays: stored?.toolOutputRetentionDaysUserSet
+      ? stored.toolOutputRetentionDays ?? DEFAULT_DATABASE_MAINTENANCE.toolOutputRetentionDays
+      : DEFAULT_DATABASE_MAINTENANCE.toolOutputRetentionDays,
   };
 }
 
 export function setDatabaseMaintenanceSettings(
   patch: Partial<DatabaseMaintenanceSettings>,
 ): DatabaseMaintenanceSettings {
+  const stored = getStoredDatabaseMaintenance();
   const next = { ...getDatabaseMaintenanceSettings(), ...patch };
-  getAppStore().set('databaseMaintenance', next);
+  getAppStore().set('databaseMaintenance', {
+    ...stored,
+    ...next,
+    toolOutputRetentionDaysUserSet:
+      stored?.toolOutputRetentionDaysUserSet === true || patch.toolOutputRetentionDays !== undefined,
+  } satisfies StoredDatabaseMaintenance);
   return next;
+}
+
+export function getToolOutputRetentionCursor(): number {
+  return getStoredDatabaseMaintenance()?.toolOutputRetentionResumeId ?? 0;
+}
+
+export function setToolOutputRetentionCursor(lastId: number): void {
+  getAppStore().set('databaseMaintenance', {
+    ...getStoredDatabaseMaintenance(),
+    toolOutputRetentionResumeId: lastId,
+  } satisfies StoredDatabaseMaintenance);
 }
 
 export function getRecentItems(type: 'workspaces' | 'documents'): RecentItem[] {
@@ -1306,6 +1372,21 @@ export const setThemeSync = setTheme;
 
 export function getWorkspaceState(workspacePath: string): WorkspaceState {
   return cloneWorkspaceState(ensureWorkspaceState(workspacePath));
+}
+
+/**
+ * One top-level field, cloned on its own. getWorkspaceState merges and clones the
+ * whole entry, which holds hundreds of KB of workstream UI state, so team
+ * resolution paid for all of it on every lookup. Only for fields that
+ * normalizeWorkspaceState passes through unchanged; attachedFolders is sanitized.
+ */
+export function getWorkspaceStateField<K extends 'localOrgBinding'>(
+  workspacePath: string,
+  field: K,
+): WorkspaceState[K] {
+  const raw = readWorkspaceStore()[workspaceKey(workspacePath)];
+  const value = raw?.[field] !== undefined ? raw[field] : createDefaultWorkspaceState(workspacePath)[field];
+  return value === undefined ? value : structuredClone(value);
 }
 
 export function setWorkspaceState(workspacePath: string, state: WorkspaceState): WorkspaceState {
@@ -1708,6 +1789,23 @@ export function savePrReviewGhAccountOverride(workspacePath: string, login: stri
   });
 }
 
+export function getWorktreeDefaultBase(workspacePath: string): WorktreeDefaultBaseSetting | undefined {
+  return getWorkspaceState(workspacePath).worktreeDefaultBase;
+}
+
+/** Replaces the whole setting; `undefined` clears it back to the remote default. */
+export function setWorktreeDefaultBase(workspacePath: string, setting: WorktreeDefaultBaseSetting | undefined): void {
+  updateWorkspaceState(workspacePath, workspace => {
+    if (setting) {
+      workspace.worktreeDefaultBase = setting.mode === 'custom'
+        ? { mode: 'custom', ref: setting.ref }
+        : { mode: setting.mode };
+    } else {
+      delete workspace.worktreeDefaultBase;
+    }
+  });
+}
+
 /** Resolve the effective gh account for a workspace: override ?? global default. */
 export function getEffectiveGhAccount(workspacePath?: string): string | undefined {
   if (workspacePath) {
@@ -1760,6 +1858,18 @@ export function isRosettaWarningDismissed(): boolean {
 
 export function dismissRosettaWarning(): void {
   getAppStore().set('rosettaWarningDismissed', true);
+}
+
+/**
+ * The user answered the launch prompt offering to migrate a database above the
+ * automatic SQLite ceiling (either way). Once set, the prompt never shows again.
+ */
+export function isSqliteMigrationConsentAnswered(): boolean {
+  return getAppStore().get('sqliteMigrationConsentAnswered', false);
+}
+
+export function markSqliteMigrationConsentAnswered(): void {
+  getAppStore().set('sqliteMigrationConsentAnswered', true);
 }
 
 export function shouldShowRosettaWarning(): boolean {
@@ -1887,6 +1997,15 @@ export function getIslandDisplay(): IslandDisplayPreference | null {
 
 export function setIslandDisplay(preference: IslandDisplayPreference): void {
   getAppStore().set('islandDisplay', preference);
+}
+
+/** The island panel size, clamped and defaulted so old or hand-edited stores stay valid. */
+export function getIslandPanelSize(): IslandPanelSize {
+  return clampIslandPanelSize(getAppStore().get('islandPanelSize'));
+}
+
+export function setIslandPanelSize(size: IslandPanelSize): void {
+  getAppStore().set('islandPanelSize', clampIslandPanelSize(size));
 }
 
 // Completion Sound Settings
@@ -2233,8 +2352,24 @@ export function setExtensionProjectIntroShown(shown: boolean): void {
 }
 
 // Extension Settings Management
+//
+// Extension scans check every extension, and each `conf` get re-parses the whole
+// app-settings file (hundreds of KB, mostly provider model catalogs). Cache the
+// parsed value until conf emits 'change', which every in-process write does.
+let _extensionSettingsCache: Record<string, ExtensionSettings> | undefined;
+let _extensionSettingsCacheStore: Store<AppStoreSchema> | undefined;
+
 export function getExtensionSettings(): Record<string, ExtensionSettings> {
-  return getAppStore().get('extensionSettings', {});
+  const appStore = getAppStore();
+  if (!appStore.events) return appStore.get('extensionSettings', {});
+  if (_extensionSettingsCacheStore !== appStore) {
+    _extensionSettingsCacheStore = appStore;
+    _extensionSettingsCache = undefined;
+    appStore.events.on('change', () => { _extensionSettingsCache = undefined; });
+  }
+  _extensionSettingsCache ??= appStore.get('extensionSettings', {});
+  // Callers mutate the result before writing it back.
+  return structuredClone(_extensionSettingsCache);
 }
 
 export function setExtensionSettings(settings: Record<string, ExtensionSettings>): void {
@@ -2629,15 +2764,20 @@ export function isWorkspaceTrusted(workspacePath: string): boolean {
          getWorkspaceState(workspacePath).agentPermissions?.permissionMode !== undefined;
 }
 
-export function setWorkspaceTrusted(workspacePath: string, trusted: boolean, mode: 'ask' | 'allow-all' | 'bypass-all' = 'ask'): void {
+export function setWorkspaceTrusted(
+  workspacePath: string,
+  trusted: boolean,
+  mode: 'ask' | 'allow-all' | 'bypass-all' = 'ask',
+  allowAllUsesClassifier?: boolean,
+): void {
   updateWorkspaceState(workspacePath, (state) => {
     const existing = state.agentPermissions;
+    // Preserve the "Allow All" classifier opt-in across trust toggles (issue #628)
+    // unless the caller sets it explicitly.
+    const classifier = allowAllUsesClassifier ?? existing?.allowAllUsesClassifier;
     state.agentPermissions = {
       permissionMode: trusted ? mode : null,
-      // Preserve the "Allow All" classifier opt-in across trust toggles (issue #628).
-      ...(existing?.allowAllUsesClassifier !== undefined && {
-        allowAllUsesClassifier: existing.allowAllUsesClassifier,
-      }),
+      ...(classifier !== undefined && { allowAllUsesClassifier: classifier }),
     };
   });
 }

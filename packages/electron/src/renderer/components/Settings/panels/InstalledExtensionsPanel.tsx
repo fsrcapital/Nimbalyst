@@ -7,6 +7,7 @@ import { ExtensionConfigPanel } from './ExtensionConfigPanel';
 import { ExtensionBackendModulesSection } from '../../ExtensionPermissions/ExtensionBackendModulesSection';
 import { useTheme } from '../../../hooks/useTheme';
 import { ToggleSwitch } from '../../GlobalSettings/SettingsToggle';
+import { requestConfirmation } from '../../../dialogs/requestConfirmation';
 
 interface InstalledExtension {
   id: string;
@@ -290,7 +291,13 @@ export const InstalledExtensionsPanel: React.FC<InstalledExtensionsPanelProps> =
   }, [posthog]);
 
   const handleUninstall = useCallback(async (extensionId: string) => {
-    if (!window.confirm('Uninstall this extension? This will remove its files and settings.')) return;
+    const approved = await requestConfirmation({
+      title: 'Uninstall extension?',
+      message: 'Uninstall this extension? This will remove its files and settings.',
+      confirmLabel: 'Uninstall',
+      destructive: true,
+    });
+    if (!approved) return;
     setProcessingId(extensionId);
     setError(null);
     try {
@@ -728,12 +735,13 @@ export const InstalledExtensionsPanel: React.FC<InstalledExtensionsPanelProps> =
                     const SettingsComponent = extensionSettingsPanels.get(selectedExtension.id)!;
                     const storage = createExtensionStorage(selectedExtension.id);
                     // READ bridge to the extension's backend-module MCP tools
-                    // (e.g. live index status, facts list). The IPC handler
-                    // resolves the active workspace from this window.
+                    // (e.g. live index status, facts list), for the project
+                    // these settings are open in. Main requires it named (#1299).
                     const callBackendTool = (toolName: string, args?: Record<string, unknown>) =>
                       window.electronAPI.invoke('extensions:ai-call-backend-tool', {
                         toolName,
                         args: args ?? {},
+                        workspacePath,
                         // Host-injected caller identity (not from extension code)
                         // so main can enforce the tool belongs to THIS extension.
                         callerExtensionId: selectedExtension.id,

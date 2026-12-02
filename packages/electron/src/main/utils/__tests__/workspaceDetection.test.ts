@@ -300,7 +300,7 @@ describe('getAdditionalDirectoriesForWorkspace', () => {
     // Real filesystem fixture so the sync fs.readdirSync path is exercised
     // end-to-end. The function is called from a synchronous loader and must
     // tolerate a missing _worktrees dir without blowing up.
-    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nim-add-dirs-'));
+    tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nim-add-dirs-')));
     projectPath = path.join(tmpRoot, 'project');
     fs.mkdirSync(projectPath);
     worktreesDir = path.join(tmpRoot, 'project_worktrees');
@@ -320,6 +320,40 @@ describe('getAdditionalDirectoriesForWorkspace', () => {
     attachedFoldersByWorkspace.set(projectPath, [attached]);
 
     expect(getAdditionalDirectoriesForWorkspace(projectPath)).toEqual([attached]);
+  });
+
+  it('grants a worktree session the folders attached to its project', () => {
+    // Attachments are stored under the project, and a worktree session asks
+    // with the worktree's path, so they used to come back empty.
+    const attached = path.join(tmpRoot, 'infra');
+    fs.mkdirSync(attached);
+    attachedFoldersByWorkspace.set(projectPath, [attached]);
+    fs.mkdirSync(worktreesDir);
+    const cwd = path.join(worktreesDir, 'proud-gorge');
+    createLinkedWorktree(projectPath, cwd, 'proud-gorge');
+
+    expect(getAdditionalDirectoriesForWorkspace(cwd, { includeSiblingWorktrees: false }).sort())
+      .toEqual([attached, fs.realpathSync.native(projectPath)].sort());
+  });
+
+  it.each([false, true])('preserves direct worktree attachments alongside inherited folders (symlink: %s)', (symlink) => {
+    const cwd = path.join(worktreesDir, 'proud-gorge');
+    createLinkedWorktree(projectPath, cwd, 'proud-gorge');
+    let openedRoot = tmpRoot;
+    if (symlink) {
+      openedRoot = path.join(tmpRoot, 'alias');
+      fs.symlinkSync(tmpRoot, openedRoot, 'junction');
+    }
+    const openedWorktree = path.join(openedRoot, 'project_worktrees', 'proud-gorge');
+    const inherited = path.join(tmpRoot, 'inherited');
+    const direct = path.join(tmpRoot, 'direct');
+    const shared = path.join(tmpRoot, 'shared');
+    for (const dir of [inherited, direct, shared]) fs.mkdirSync(dir);
+    attachedFoldersByWorkspace.set(path.join(openedRoot, 'project'), [inherited, shared]);
+    attachedFoldersByWorkspace.set(openedWorktree, [direct, shared]);
+
+    expect(getAdditionalDirectoriesForWorkspace(openedWorktree, { includeSiblingWorktrees: false }).sort())
+      .toEqual([direct, inherited, shared, fs.realpathSync.native(projectPath)].sort());
   });
 
   it('returns an empty list for a project with no worktrees and no extension marker', () => {
@@ -388,52 +422,52 @@ describe('getAdditionalDirectoriesForWorkspace', () => {
 });
 
 describe('findNearestAncestor', () => {
-  const trusted = new Set(['/path/to/project']);
+  const trusted = new Set([path.normalize('/path/to/project')]);
   const pred = (dir: string) => trusted.has(dir);
 
   it('returns the start path itself when it matches', () => {
-    expect(findNearestAncestor('/path/to/project', pred)).toBe('/path/to/project');
+    expect(findNearestAncestor(path.normalize('/path/to/project'), pred)).toBe(path.normalize('/path/to/project'));
   });
 
   it('walks up to the nearest matching ancestor (subfolder cascade)', () => {
-    expect(findNearestAncestor('/path/to/project/packages/electron', pred))
-      .toBe('/path/to/project');
-    expect(findNearestAncestor('/path/to/project/src', pred)).toBe('/path/to/project');
+    expect(findNearestAncestor(path.normalize('/path/to/project/packages/electron'), pred))
+      .toBe(path.normalize('/path/to/project'));
+    expect(findNearestAncestor(path.normalize('/path/to/project/src'), pred)).toBe(path.normalize('/path/to/project'));
   });
 
   it('returns null when no ancestor matches', () => {
-    expect(findNearestAncestor('/some/other/place', pred)).toBe(null);
+    expect(findNearestAncestor(path.normalize('/some/other/place'), pred)).toBe(null);
   });
 
   it('returns the most specific matching ancestor when several match', () => {
-    const t2 = new Set(['/a', '/a/b/c']);
-    expect(findNearestAncestor('/a/b/c/d', (d) => t2.has(d))).toBe('/a/b/c');
+    const t2 = new Set([path.normalize('/a'), path.normalize('/a/b/c')]);
+    expect(findNearestAncestor(path.normalize('/a/b/c/d'), (d) => t2.has(d))).toBe(path.normalize('/a/b/c'));
   });
 
   it('handles empty input and trailing slashes', () => {
     expect(findNearestAncestor('', pred)).toBe(null);
-    expect(findNearestAncestor('/path/to/project/packages/', pred)).toBe('/path/to/project');
+    expect(findNearestAncestor(path.normalize('/path/to/project/packages/'), pred)).toBe(path.normalize('/path/to/project'));
   });
 
   describe('stopAt boundary', () => {
     it('still returns a match found at or below the boundary', () => {
       // boundary === the matching ancestor: it is tested, then the walk stops.
-      expect(findNearestAncestor('/path/to/project/src', pred, '/path/to/project'))
-        .toBe('/path/to/project');
+      expect(findNearestAncestor(path.normalize('/path/to/project/src'), pred, path.normalize('/path/to/project')))
+        .toBe(path.normalize('/path/to/project'));
     });
 
     it('does NOT climb past the boundary to a higher match', () => {
       // A trusted grandparent must not be inherited when a nearer boundary caps
       // the walk - this is the trust-boundary guard for nested projects.
-      const t = new Set(['/root']);
+      const t = new Set([path.normalize('/root')]);
       const p = (d: string) => t.has(d);
-      expect(findNearestAncestor('/root/child/leaf', p, '/root/child')).toBe(null);
+      expect(findNearestAncestor(path.normalize('/root/child/leaf'), p, path.normalize('/root/child'))).toBe(null);
     });
 
     it('returns the nearer match even when a farther one also matches', () => {
-      const t = new Set(['/root', '/root/child']);
+      const t = new Set([path.normalize('/root'), path.normalize('/root/child')]);
       const p = (d: string) => t.has(d);
-      expect(findNearestAncestor('/root/child/leaf', p, '/root/child')).toBe('/root/child');
+      expect(findNearestAncestor(path.normalize('/root/child/leaf'), p, path.normalize('/root/child'))).toBe(path.normalize('/root/child'));
     });
   });
 });

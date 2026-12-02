@@ -27,7 +27,9 @@ import {
 import { setCanvasCallbacks } from '@nimbalyst/runtime/canvas';
 
 import { customEditorRegistry } from '../CustomEditors/registry';
-import { EmbedFrame } from './EmbedFrame';
+import { HTML_PAGE_FILE_EXTENSION } from '@nimbalyst/runtime/ui/htmlEmbed/htmlPageCodec';
+import { DesktopEmbedRenderer } from './DesktopEmbedRenderer';
+import { registerPlacedViewCommands } from './placedViewCommands';
 import { CanvasCardHost } from './CanvasCardHost';
 import { CanvasCardPreview } from './CanvasCardPreview';
 import { canvasCardCommentCounts } from './canvasCardCommentCounts';
@@ -42,11 +44,16 @@ export { createEmbeddedFileHost } from './createEmbeddedFileHost';
 export { CanvasCardHost } from './CanvasCardHost';
 
 function syncEmbeddableExtensions(): void {
-  setEmbeddableExtensions(customEditorRegistry.getRegisteredExtensions());
+  // `.html` renders in the HTML embed sandbox whether or not an extension
+  // claims the suffix for tabs.
+  setEmbeddableExtensions([...customEditorRegistry.getRegisteredExtensions(), HTML_PAGE_FILE_EXTENSION]);
 }
 
 export function registerEmbedFrame(): void {
-  setEmbedPluginCallbacks({ renderEmbed: EmbedFrame });
+  // A placed view (`parsePlacedViewUrl`) draws live; anything else is a file or shared document.
+  setEmbedPluginCallbacks({ renderEmbed: DesktopEmbedRenderer });
+  // Slash entries that place a view of a type, or a list of decisions, in the page.
+  registerPlacedViewCommands();
   // The canvas's card slot, filled from the same place and for the same reason:
   // one renderer-side module owns "how a reference becomes a mounted editor,"
   // whether the surface arranging those references is a document or a board.

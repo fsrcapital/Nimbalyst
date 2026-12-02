@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AuthInfo, Event, LoginAuthenticationResponseDetails, WebContents } from 'electron';
+import type { AuthInfo, Event, AuthenticationResponseDetails, WebContents } from 'electron';
 import type { BrowserHttpAuthCredentials, BrowserHttpAuthRequest, BrowserLoginOptions } from '../../shared/browserHttpAuth';
 import { browserCredentialTarget, type BrowserCredentialVault } from './WindowsBrowserCredentials';
 import { isStagingWordPressLogin, wordPressLoginScript } from './browserWordPressLogin';
@@ -27,7 +27,7 @@ export class BrowserHttpAuth {
     const attempted = new Set<string>();
     let navigationVersion = 0;
     const cancel = () => this.cancelFor(wc);
-    const login = (event: Event, details: LoginAuthenticationResponseDetails, authInfo: AuthInfo,
+    const login = (event: Event, details: AuthenticationResponseDetails, authInfo: AuthInfo,
       callback: (username?: string, password?: string) => void): void => {
       event.preventDefault();
       cancel();

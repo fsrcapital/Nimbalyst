@@ -24,10 +24,12 @@ import {
   listExtensionBackendModules,
   resolveExtensionBackendModules,
 } from '../ipc/ExtensionHandlers';
-import { getExtensionEnabled } from '../utils/store';
+import { getExtensionEnabled, isDeveloperMode } from '../utils/store';
 import { getRegisteredWorkspacePaths } from '../mcp/mcpWorkspaceResolver';
-import { clearBackendToolsForModule } from '../mcp/backendToolRegistry';
+import { listOpenWorkspacePaths } from '../window/windowState';
+import { clearBackendToolsForModule, clearBackendTools } from '../mcp/backendToolRegistry';
 import { logger } from '../utils/logger';
+import { isGitRepositoryInUse } from '../file/GitWatcherLifecycle';
 
 /** One extension's resolved backend-module declarations + disk path. */
 export interface ResolvedBackendModules {
@@ -44,6 +46,12 @@ export interface ResolvedBackendModules {
    * open before the user has opted into the provider.
    */
   agentProviderModuleIds?: string[];
+  /**
+   * Manifest `requiresDeveloperMode`. These modules are started only while
+   * Developer Mode is on and stopped when it is turned off, which is also what
+   * keeps their MCP tools away from agents.
+   */
+  requiresDeveloperMode?: boolean;
 }
 
 /**
@@ -57,13 +65,76 @@ export interface BackendModuleLifecycleDeps {
   resolveBackendModules: (extensionId: string) => Promise<ResolvedBackendModules | null>;
   /** Whether an extension is enabled (mirrors store.getExtensionEnabled). */
   isExtensionEnabled: (extensionId: string) => boolean;
+  /** Whether Developer Mode is on (mirrors store.isDeveloperMode). */
+  isDeveloperMode: () => boolean;
   /** Currently-open workspace paths. */
   collectWorkspaces: () => string[];
+  isWorkspaceInUse: (workspacePath: string) => boolean;
   startModule: (args: StartModuleArgs) => Promise<ModuleHandle>;
   stopModule: (extensionId: string, moduleId: string, workspacePath: string) => Promise<void>;
   /** Every module handle the host currently tracks (for stop-everywhere on disable). */
   listModuleHandles: () => ModuleHandle[];
+  onModuleStateChanged: (listener: (handle: ModuleHandle) => void) => () => void;
   clearBackendToolsForModule: (extensionId: string, moduleId: string) => void;
+  clearBackendTools: (workspacePath: string, extensionId: string, moduleId: string) => void;
+}
+
+// Serialize each module's starts and stops. Consent for one module must not
+// keep an unrelated running backend alive after its workspace closes.
+const moduleOperations = new Map<string, Promise<void>>();
+function runForModule(workspacePath: string, extensionId: string, moduleId: string, operation: () => Promise<void>): Promise<void> {
+  const key = JSON.stringify([workspacePath, extensionId, moduleId]);
+  const previous = moduleOperations.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(operation);
+  moduleOperations.set(key, next);
+  const forget = () => {
+    if (moduleOperations.get(key) === next) moduleOperations.delete(key);
+  };
+  void next.then(forget, forget);
+  return next;
+}
+
+/** Remember startup only while a workspace has a window or unfinished turn. */
+export class WorkspaceBackendLifecycle {
+  private readonly started = new Map<string, Promise<boolean>>();
+  constructor(private readonly deps: BackendModuleLifecycleDeps) {}
+
+  /** Lazy importer/provider starts can finish outside the eager-start queue. */
+  observeModuleStarts(): () => void {
+    return this.deps.onModuleStateChanged(handle => {
+      if (handle.state.status !== 'running' || this.deps.isWorkspaceInUse(handle.workspacePath)) return;
+      void this.prune().catch(error => logger.main.error('Failed to release late workspace extension:', error));
+    });
+  }
+
+  open(workspacePath: string): Promise<boolean> {
+    if (!this.deps.isWorkspaceInUse(workspacePath) || this.started.has(workspacePath)) return Promise.resolve(false);
+    const opening = startWorkspaceBackendModules(workspacePath, this.deps).then(() => true).catch(error => {
+      if (this.started.get(workspacePath) === opening) this.started.delete(workspacePath);
+      throw error;
+    });
+    this.started.set(workspacePath, opening);
+    return opening;
+  }
+
+  async prune(): Promise<void> {
+    const paths = new Set([...this.started.keys(), ...this.deps.listModuleHandles().map(h => h.workspacePath)]);
+    for (const workspacePath of paths) {
+      if (!this.deps.isWorkspaceInUse(workspacePath)) this.started.delete(workspacePath);
+    }
+    await Promise.all(this.deps.listModuleHandles().map(handle => {
+      const { workspacePath, extensionId, moduleId } = handle;
+      if (this.deps.isWorkspaceInUse(workspacePath) || handle.state.status === 'stopped') return;
+      // There is no runtime to release while consent is pending. The start
+      // path (or the lazy-start observer) rechecks ownership when it settles.
+      if (handle.state.status === 'awaiting-consent') return;
+      return runForModule(workspacePath, extensionId, moduleId, async () => {
+        if (this.deps.isWorkspaceInUse(workspacePath)) return;
+        await this.deps.stopModule(extensionId, moduleId, workspacePath);
+        this.deps.clearBackendTools(workspacePath, extensionId, moduleId);
+      });
+    }));
+  }
 }
 
 /** Start every module of `resolved` across each of `workspaces`. */
@@ -72,6 +143,12 @@ async function startModulesAcrossWorkspaces(
   workspaces: string[],
   deps: BackendModuleLifecycleDeps
 ): Promise<void> {
+  if (resolved.requiresDeveloperMode && !deps.isDeveloperMode()) {
+    logger.main.info(
+      `[backendModuleLifecycle] skip ${resolved.extensionId}: requires Developer Mode, which is off`
+    );
+    return;
+  }
   if (workspaces.length === 0) {
     logger.main.info(
       `[backendModuleLifecycle] ${resolved.extensionId}: no open workspaces; ` +
@@ -94,17 +171,38 @@ async function startModulesAcrossWorkspaces(
     }
     for (const workspacePath of workspaces) {
       try {
-        const handle = await deps.startModule({
-          extensionId: resolved.extensionId,
-          extensionName: resolved.extensionName,
-          extensionPath: resolved.extensionPath,
-          module,
-          workspacePath,
+        await runForModule(workspacePath, resolved.extensionId, module.id, async () => {
+          if (!deps.isWorkspaceInUse(workspacePath) || !deps.isExtensionEnabled(resolved.extensionId)) return;
+          // Developer Mode may have been turned off while this start was queued.
+          if (resolved.requiresDeveloperMode && !deps.isDeveloperMode()) return;
+          const handle = await deps.startModule({
+            extensionId: resolved.extensionId,
+            extensionName: resolved.extensionName,
+            extensionPath: resolved.extensionPath,
+            module,
+            workspacePath,
+          });
+          logger.main.info(
+            `[backendModuleLifecycle] start ${resolved.extensionId}/${module.id} ` +
+              `@ ${workspacePath} -> ${handle.state.status}`
+          );
+          // Consent or process startup may have finished after the last owner
+          // left, after the extension was disabled, or after Developer Mode was
+          // turned off. The stop for those ran while this start was in flight
+          // and may have found nothing to stop, so undo the start here.
+          const stillWanted =
+            deps.isWorkspaceInUse(workspacePath) &&
+            deps.isExtensionEnabled(resolved.extensionId) &&
+            (!resolved.requiresDeveloperMode || deps.isDeveloperMode());
+          if (!stillWanted) {
+            await deps.stopModule(resolved.extensionId, module.id, workspacePath);
+            deps.clearBackendTools(workspacePath, resolved.extensionId, module.id);
+            logger.main.info(
+              `[backendModuleLifecycle] stopped ${resolved.extensionId}/${module.id} @ ${workspacePath}: ` +
+                `no longer wanted by the time it started`
+            );
+          }
         });
-        logger.main.info(
-          `[backendModuleLifecycle] start ${resolved.extensionId}/${module.id} ` +
-            `@ ${workspacePath} -> ${handle.state.status}`
-        );
       } catch (error) {
         logger.main.error(
           `[backendModuleLifecycle] failed to start ${resolved.extensionId}/${module.id} ` +
@@ -183,6 +281,45 @@ export async function startWorkspaceBackendModules(
 }
 
 /**
+ * Bring `requiresDeveloperMode` extensions in line with the Developer Mode
+ * setting after it changes: start their backend modules in every open
+ * workspace when it is turned on, stop them everywhere when it is turned off.
+ * Extensions without the flag are untouched.
+ */
+export async function syncDeveloperModeBackendModules(
+  deps: BackendModuleLifecycleDeps
+): Promise<void> {
+  const developerMode = deps.isDeveloperMode();
+  const all = await deps.listBackendModuleExtensions();
+  for (const resolved of all) {
+    if (!resolved.requiresDeveloperMode) continue;
+    if (!developerMode) {
+      await stopExtensionBackendModules(resolved.extensionId, deps);
+    } else if (deps.isExtensionEnabled(resolved.extensionId)) {
+      await startModulesAcrossWorkspaces(resolved, deps.collectWorkspaces(), deps);
+    }
+  }
+}
+
+/**
+ * Retry every module parked in `awaiting-trust`. Called after a workspace is
+ * trusted: the host never retries on its own, so without this a module that
+ * tried to start before trust stays down until the workspace is reopened.
+ */
+export async function retryBackendModulesAwaitingTrust(
+  deps: BackendModuleLifecycleDeps
+): Promise<void> {
+  const workspaces = new Set(
+    deps.listModuleHandles()
+      .filter((handle) => handle.state.status === 'awaiting-trust')
+      .map((handle) => handle.workspacePath)
+  );
+  for (const workspacePath of workspaces) {
+    await startWorkspaceBackendModules(workspacePath, deps);
+  }
+}
+
+/**
  * Start the backend modules of every enabled extension across all open
  * workspaces. Called once after windows/workspaces are ready at startup.
  */
@@ -207,11 +344,19 @@ export function getDefaultBackendModuleLifecycleDeps(): BackendModuleLifecycleDe
     listBackendModuleExtensions: () => listExtensionBackendModules(),
     resolveBackendModules: (extensionId) => resolveExtensionBackendModules(extensionId),
     isExtensionEnabled: (extensionId) => getExtensionEnabled(extensionId),
-    collectWorkspaces: () => getRegisteredWorkspacePaths(),
+    isDeveloperMode: () => isDeveloperMode(),
+    // A workspace is registered for MCP routing only once its window reports an
+    // open file or runs an agent turn. A window that has done neither is still
+    // an open project: turning an extension on (or Developer Mode, for an
+    // extension that requires it) must start its modules there too.
+    collectWorkspaces: () => [...new Set([...getRegisteredWorkspacePaths(), ...listOpenWorkspacePaths()])],
+    isWorkspaceInUse: workspacePath => isGitRepositoryInUse(workspacePath, new Set([workspacePath])),
+    clearBackendTools,
     startModule: (args) => getPrivilegedExtensionHost().startModule(args),
     stopModule: (extensionId, moduleId, workspacePath) =>
       getPrivilegedExtensionHost().stopModule(extensionId, moduleId, workspacePath),
     listModuleHandles: () => getPrivilegedExtensionHost().list(),
+    onModuleStateChanged: listener => getPrivilegedExtensionHost().onStateChanged(listener),
     clearBackendToolsForModule: (extensionId, moduleId) =>
       clearBackendToolsForModule(extensionId, moduleId),
   };

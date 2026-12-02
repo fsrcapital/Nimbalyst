@@ -1,2 +1,2 @@
-Set-Location C:\Code\Nimbalyst\packages\electron
-npm run build:win
+& pnpm --dir (Join-Path $PSScriptRoot 'packages/electron') run build:win
+exit $LASTEXITCODE

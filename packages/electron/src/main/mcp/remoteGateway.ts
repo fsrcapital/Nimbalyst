@@ -25,6 +25,7 @@ export interface RemoteGatewayDependencies {
       title?: string;
       useWorktree: boolean;
     },
+    onCreated?: (sessionId: string) => void,
   ): Promise<unknown>;
   getSessionResult(workspacePath: string, sessionId: string): Promise<unknown>;
   getTranscript(workspacePath: string, sessionId: string): Promise<unknown>;

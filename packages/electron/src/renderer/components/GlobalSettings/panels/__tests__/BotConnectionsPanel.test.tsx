@@ -7,12 +7,13 @@ afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('BotConnectionsPanel', () => {
   it('grants selected projects, shows a token only at creation, and revokes access', async () => {
-    const connection = { id: 'bot-1', name: 'Grokbot', workspacePaths: ['/chosen'], createdAt: 1 };
+    const connection = { id: 'bot-1', name: 'Grokbot', workspacePaths: ['/chosen'], createdAt: 1, webhooks: [{ sessionId: 'session-1', workspacePath: '/chosen', resultRevision: 1, capturePending: false, status: 'pending', attempts: 1, pendingDeliveries: 1, error: 'HTTP 503' }] };
     let connections: typeof connection[] = [];
     const invoke = vi.fn(async (channel: string, input?: unknown) => {
       if (channel === 'bot-access:list') return { connections, port: 3457 };
       if (channel === 'bot-access:create') { connections = [connection]; return { ...connection, token: 'nb1.secret' }; }
       if (channel === 'bot-access:revoke') { connections = []; return { success: true }; }
+      if (channel === 'bot-access:test-webhook') return { registered: true };
       throw new Error(`Unexpected channel: ${channel}`);
     });
     const previous = window.electronAPI;
@@ -26,6 +27,9 @@ describe('BotConnectionsPanel', () => {
       expect(invoke).toHaveBeenCalledWith('bot-access:create', { name: 'Grokbot', workspacePaths: ['/chosen'] });
       fireEvent.click(screen.getByRole('button', { name: 'Dismiss Token' }));
       expect(screen.queryByLabelText('Bot Token')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Test Delivery' }));
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith('bot-access:test-webhook', { botId: 'bot-1', workspacePath: '/chosen', sessionId: 'session-1' }));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Test Delivery' }).hasAttribute('disabled')).toBe(false));
       unmount();
       render(<BotConnectionsPanel projects={[]} />);
       await screen.findByRole('button', { name: 'Revoke Grokbot' });
