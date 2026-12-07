@@ -41,6 +41,15 @@ private final class NoBackgroundTasks: BackgroundTaskScheduling {
     func end(_ id: Int) {}
 }
 
+@MainActor
+private final class DiscardRecorder: NSObject, WKScriptMessageHandler {
+    var paths: [String] = []
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if let path = message.body as? String { paths.append(path) }
+    }
+}
+
 /// A stand-in console page speaking the bridge from `web-console/src/embedded`.
 /// `window.__flushStatus` sets what `flushPending` answers.
 private let fixtureHTML = """
@@ -51,17 +60,19 @@ private let fixtureHTML = """
   const marker = window.__NIMBALYST_EMBED__;
   window.__delivered = null;
   window.__flushStatus = 'acknowledged';
-  window.__flushDelayMs = 0;
   function post(message) { window.webkit.messageHandlers[marker.bridge].postMessage(message); }
   if (marker) {
     Object.defineProperty(window, '__nimbalystConsoleBridge', { value: Object.freeze({
       protocol: 1,
       deliverSession(payload) { window.__delivered = payload; return true; },
       async flushPending(timeoutMs) {
-        if (window.__flushDelayMs) await new Promise((r) => setTimeout(r, window.__flushDelayMs));
+        if (window.__beforeFlush) await window.__beforeFlush();
         return { status: window.__flushStatus, detail: null };
       },
-      discardUnsynced() { window.__discarded = (window.__discarded || 0) + 1; return 2; },
+      discardUnsynced() {
+        window.webkit.messageHandlers.fixtureDiscard?.postMessage(location.pathname);
+        return 2;
+      },
     }) });
     post({ type: 'ready', protocol: 1 });
     post({ type: 'route', path: location.pathname, title: document.title, canGoBack: false });
@@ -143,10 +154,15 @@ final class PagesWebViewTests: XCTestCase {
         return false
     }
 
-    private func openReady(_ harness: Harness) async {
+    private func openReady(_ harness: Harness) async throws {
         harness.controller.open(wiki)
-        let ready = await waitUntil { harness.controller.bridgeReady && harness.controller.title == "Fixture Page" }
-        XCTAssertTrue(ready, "phase=\(harness.controller.phase) title=\(harness.controller.title)")
+        // The first simulator WebKit process can take minutes to start on a cold runner.
+        let ready = await waitUntil(300) { harness.controller.bridgeReady && harness.controller.title == "Fixture Page" }
+        guard ready else {
+            throw NSError(domain: "PagesWebViewTests", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Fixture failed to load: phase=\(harness.controller.phase) title=\(harness.controller.title)"
+            ])
+        }
     }
 
     func testFixturePageSpeaksTheBridge() async throws {
@@ -155,7 +171,7 @@ final class PagesWebViewTests: XCTestCase {
         defer { controller.tearDown() }
 
         // ready + route: native title from the console.
-        await openReady(harness)
+        try await openReady(harness)
         XCTAssertEqual(controller.phase, .ready)
         XCTAssertEqual(harness.loads.map(\.absoluteString), ["https://console.nimbalyst.com/org/organization-fixture/project/p1/wiki"])
 
@@ -203,7 +219,7 @@ final class PagesWebViewTests: XCTestCase {
     func testSessionForAPreviousSelectionIsNeverDelivered() async throws {
         let harness = Harness()
         defer { harness.controller.tearDown() }
-        await openReady(harness)
+        try await openReady(harness)
         // Re-pairing (same account id, new generation) lands during the JWT read.
         harness.duringJwtRead = { [unowned harness] in
             harness.account = ConsoleAccountContext(accountId: "acct", apiBase: URL(string: "https://sync.example")!, generation: 2)
@@ -221,7 +237,7 @@ final class PagesWebViewTests: XCTestCase {
         var harness: Harness? = Harness()
         var entered = false
         harness!.duringJwtRead = { entered = true; try? await Task.sleep(for: .seconds(30)) }
-        await openReady(harness!)
+        try await openReady(harness!)
         _ = try await harness!.js("window.webkit.messageHandlers.nimbalystConsole.postMessage({type:'sessionExpired', requestId:'r1', orgId:null}); 1")
         let started = await waitUntil { entered }
         XCTAssertTrue(started)
@@ -240,8 +256,10 @@ final class PagesWebViewTests: XCTestCase {
     func testReplacingThePageGoesThroughTheLeaveGuard() async throws {
         let harness = Harness()
         let controller = harness.controller!
+        let discards = DiscardRecorder()
+        controller.webView.configuration.userContentController.add(discards, name: "fixtureDiscard")
         defer { controller.tearDown() }
-        await openReady(harness)
+        try await openReady(harness)
 
         // Edits the server acknowledges on flush: the replacement just happens.
         controller.handle(.editState(editing: true, unsynced: true))
@@ -272,8 +290,9 @@ final class PagesWebViewTests: XCTestCase {
         let leave = try XCTUnwrap(controller.confirmPendingLeave())
         let leavesScreen = await leave.value
         XCTAssertFalse(leavesScreen)
-        let discardCalls = try await harness.js("window.__discarded") as? Int
-        XCTAssertEqual(discardCalls, 1, "Leave discards the console's unacknowledged edits")
+        let reportedDiscard = await waitUntil { !discards.paths.isEmpty }
+        XCTAssertTrue(reportedDiscard)
+        XCTAssertEqual(discards.paths, [trackers.path], "Leave discards once in the document being replaced")
         XCTAssertEqual(harness.loads.count, loadsBefore + 1)
         XCTAssertEqual(harness.loads.last?.path, "/org/organization-fixture/project/p1/wiki")
     }
@@ -285,7 +304,7 @@ final class PagesWebViewTests: XCTestCase {
         let harness = Harness()
         let controller = harness.controller!
         defer { controller.tearDown() }
-        await openReady(harness)
+        try await openReady(harness)
         _ = try await harness.js("window.__flushStatus = 'timed-out'; 1")
         controller.handle(.editState(editing: true, unsynced: true))
         let loadsBefore = harness.loads.count
@@ -318,18 +337,22 @@ final class PagesWebViewTests: XCTestCase {
         let harness = Harness()
         let controller = harness.controller!
         defer { controller.tearDown() }
-        await openReady(harness)
-        _ = try await harness.js("window.__flushDelayMs = 300; 1")
+        try await openReady(harness)
+        _ = try await harness.js("""
+            window.__beforeFlush = () => new Promise(resolve => {
+                window.__beforeFlush = () => { resolve(); };
+                window.__firstFlushStarted = true;
+            }); 1
+            """)
         controller.handle(.editState(editing: true, unsynced: true))
         let loadsBefore = harness.loads.count
         let marks = try XCTUnwrap(ConsoleRoute(path: "/org/organization-fixture/project/p1/marks"))
 
         let toTrackers = Task { await controller.requestOpen(trackers) }
-        try await Task.sleep(for: .milliseconds(100))
-        _ = try await harness.js("window.__flushDelayMs = 0; 1")
+        let firstFlushStarted = await waitUntil { (try? await harness.js("window.__firstFlushStarted")) as? Bool == true }
+        XCTAssertTrue(firstFlushStarted)
         await controller.requestOpen(marks)
         await toTrackers.value
-        try await Task.sleep(for: .milliseconds(100))
 
         XCTAssertEqual(harness.loads.count, loadsBefore + 1, "only the newest request loads")
         XCTAssertEqual(harness.loads.last?.path, "/org/organization-fixture/project/p1/marks")
@@ -344,7 +367,7 @@ final class PagesWebViewTests: XCTestCase {
         let harness = Harness()
         let controller = harness.controller!
         defer { controller.tearDown() }
-        await openReady(harness)
+        try await openReady(harness)
         let firstNonce = try XCTUnwrap(controller.documentNonce)
         MintStub.delay = 0.5
         _ = try await harness.js("window.webkit.messageHandlers.nimbalystConsole.postMessage({type:'requestSession', requestId:'r1', orgId:'organization-fixture'}); 1")

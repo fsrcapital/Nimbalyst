@@ -771,7 +771,8 @@ final class SessionListWindowTests: XCTestCase {
         var statements = [
             "children": SessionListSQL.childrenQuery(),
             "memberIds": SessionListSQL.memberIdsQuery,
-            "memberInsert": SessionListProjection.memberInsert(restriction: "1 = 1"),
+            "memberInsert": SessionListProjection.memberInsert(dirtyOnly: false),
+            "dirtyMemberInsert": SessionListProjection.memberInsert(dirtyOnly: true),
             "groupInsert": SessionListProjection.groupInsert(restriction: "1 = 1"),
         ]
         for source in [SessionListSQL.KeySource.recent, .attention, .session, .explicit] {

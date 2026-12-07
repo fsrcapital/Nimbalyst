@@ -225,12 +225,15 @@ enum SessionListProjection {
     }
 
 
-    /// Resolve member facts for a set of sessions. `restriction` narrows it to the
-    /// dirty batch for an incremental refresh, or to everything for a rebuild.
-    static func memberInsert(restriction: String) -> String {
-        """
+    /// Start incremental lookups at the dirty IDs. An IN filter on sessions can
+    /// make SQLite scan every session in the project to find the same rows.
+    static func memberInsert(dirtyOnly: Bool) -> String {
+        let source = dirtyOnly
+            ? "sessionListGroupDirty d CROSS JOIN sessions b ON b.id = d.sessionId AND d.projectId = :projectId"
+            : "sessions b"
+        return """
         WITH RECURSIVE \(SessionTreeSQL.groupKeys("member", seeds: """
-            SELECT b.id FROM sessions b WHERE \(visible("b")) AND \(restriction)
+            SELECT b.id FROM \(source) WHERE \(visible("b"))
             """, visible: visible)),
         keyed AS MATERIALIZED (
             SELECT b.id, b.projectId, b.sessionType, b.createdAt, b.updatedAt, b.isExecuting,
@@ -362,26 +365,26 @@ enum SessionListProjection {
         guard dirtyCount > 0 else { return 0 }
 
         let arguments: StatementArguments = ["projectId": projectId, "metaEnabled": metaAgentEnabled ? 1 : 0]
-        let dirtyIds = "SELECT sessionId FROM sessionListGroupDirty WHERE projectId = :projectId"
+        let dirtyMembers = """
+            FROM sessionListGroupDirty d CROSS JOIN sessionListGroupMembers m INDEXED BY idx_slgm_session
+            ON m.projectId = d.projectId AND m.sessionId = d.sessionId
+            WHERE d.projectId = :projectId
+            """
+        let rememberGroups = """
+            INSERT OR IGNORE INTO sessionListGroupTouched(groupKey)
+            SELECT m.groupKey \(dirtyMembers)
+            """
 
         try db.execute(sql: "DELETE FROM sessionListGroupTouched")
         // Groups the changed rows used to belong to...
-        try db.execute(sql: """
-            INSERT OR IGNORE INTO sessionListGroupTouched(groupKey)
-            SELECT groupKey FROM sessionListGroupMembers
-            WHERE projectId = :projectId AND sessionId IN (\(dirtyIds))
-            """, arguments: arguments)
+        try db.execute(sql: rememberGroups, arguments: arguments)
         try db.execute(sql: """
             DELETE FROM sessionListGroupMembers
-            WHERE projectId = :projectId AND sessionId IN (\(dirtyIds))
+            WHERE rowid IN (SELECT m.rowid \(dirtyMembers))
             """, arguments: arguments)
-        try db.execute(sql: memberInsert(restriction: "b.id IN (\(dirtyIds))"), arguments: arguments)
+        try db.execute(sql: memberInsert(dirtyOnly: true), arguments: arguments)
         // ...and the groups they belong to now.
-        try db.execute(sql: """
-            INSERT OR IGNORE INTO sessionListGroupTouched(groupKey)
-            SELECT groupKey FROM sessionListGroupMembers
-            WHERE projectId = :projectId AND sessionId IN (\(dirtyIds))
-            """, arguments: arguments)
+        try db.execute(sql: rememberGroups, arguments: arguments)
 
         let touched = "SELECT groupKey FROM sessionListGroupTouched"
         try db.execute(sql: """
@@ -407,7 +410,7 @@ enum SessionListProjection {
         try db.execute(sql: """
             DELETE FROM sessionListGroupMembers WHERE projectId = :projectId
             """, arguments: arguments)
-        try db.execute(sql: memberInsert(restriction: "1 = 1"), arguments: arguments)
+        try db.execute(sql: memberInsert(dirtyOnly: false), arguments: arguments)
         try db.execute(sql: groupInsert(restriction: "1 = 1"), arguments: arguments)
         try db.execute(sql: """
             INSERT OR REPLACE INTO sessionListGroupState(projectId, metaAgentEnabled)
