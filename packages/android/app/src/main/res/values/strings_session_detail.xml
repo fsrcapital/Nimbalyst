@@ -7,6 +7,7 @@
     <string name="session_detail_jump_to_prompt">Jump to Prompt</string>
     <string name="session_detail_executing">Executing…</string>
     <string name="session_detail_waiting">Waiting for response</string>
+    <string name="session_waiting_for_your_input">Waiting for your input</string>
 
     <string name="session_detail_prompt_picker_search">Search prompts</string>
     <string name="session_detail_prompt_picker_no_results">No prompts match \"%1$s\"</string>

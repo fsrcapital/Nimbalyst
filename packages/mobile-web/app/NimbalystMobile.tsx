@@ -1,9 +1,11 @@
 "use client";
+
 /* eslint-disable @next/next/no-img-element -- vinext's next/image shim uses a second React renderer in the browser. */
 
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import PairingPanel from "./PairingPanel";
 import NotificationBell from "./NotificationBell";
+import StructuredInputCard from "./StructuredInputCard";
 import { getStoredPairing, type StoredPairing } from "../lib/pairingStore";
 import {
   cancelGatewaySession,
@@ -545,6 +547,10 @@ function InteractivePromptCard({
   const [selectedAnswers, setSelectedAnswers] = useState<Record<string, string[]>>({});
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
 
+  if (prompt.promptType === "request_user_input_request") {
+    return <StructuredInputCard form={prompt.form} busy={busy} error={error} onRespond={onRespond} />;
+  }
+
   if (prompt.promptType === "permission_request") {
     return (
       <section className={`interactive-card ${prompt.isDestructive ? "interactive-danger" : ""}`}>
@@ -824,6 +830,7 @@ export default function NimbalystMobile() {
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageError, setUsageError] = useState("");
   const transcriptEndRef = useRef<HTMLDivElement>(null);
+  const pendingPromptRef = useRef<HTMLDivElement>(null);
   const lastTranscriptCursorRef = useRef(0);
   const lastTranscriptSessionRef = useRef("");
   const selectedWorkspacePathRef = useRef(selectedWorkspacePath);
@@ -1003,11 +1010,16 @@ export default function NimbalystMobile() {
     };
   }, [demoMode, pairing, selectedSessionId, selectedSessionWorkspacePath, transcriptRefreshKey]);
 
+  const visiblePendingPromptId = detailOpen && !editing ? transcript.pendingPrompt?.promptId : undefined;
   useEffect(() => {
     if (transcript.cursor === lastTranscriptCursorRef.current) return;
     lastTranscriptCursorRef.current = transcript.cursor;
-    transcriptEndRef.current?.scrollIntoView({ block: "end" });
-  }, [transcript.cursor]);
+    if (!visiblePendingPromptId) transcriptEndRef.current?.scrollIntoView({ block: "end" });
+  }, [transcript.cursor, visiblePendingPromptId]);
+
+  useEffect(() => {
+    if (visiblePendingPromptId) pendingPromptRef.current?.scrollIntoView({ block: "start" });
+  }, [visiblePendingPromptId]);
 
   const updateSelected = (patch: Partial<Session>) => {
     if (!selectedSession) return;
@@ -1157,7 +1169,8 @@ export default function NimbalystMobile() {
   };
 
   const respondToPendingPrompt = async (response: Record<string, unknown>) => {
-    if (!selectedSession || !pairing || !transcript.pendingPrompt) return;
+    const pending = transcript.pendingPrompt;
+    if (!selectedSession || !pairing || !pending) return;
     setPromptResponseBusy(true);
     setPromptResponseError("");
     try {
@@ -1165,10 +1178,12 @@ export default function NimbalystMobile() {
         pairing.account,
         selectedSession.workspacePath,
         selectedSession.id,
-        transcript.pendingPrompt,
+        pending,
         response,
       );
-      setTranscript((current) => ({ ...current, pendingPrompt: null }));
+      setTranscript((current) => current.pendingPrompt?.promptId === pending.promptId
+        ? { ...current, pendingPrompt: null }
+        : current);
       setTranscriptRefreshKey((current) => current + 1);
     } catch (caught) {
       setPromptResponseError(caught instanceof Error ? caught.message : "Could not send your response.");
@@ -1448,13 +1463,15 @@ export default function NimbalystMobile() {
           </div>
 
           {connected && !editing && transcript.pendingPrompt ? (
-            <InteractivePromptCard
-              key={transcript.pendingPrompt.promptId}
-              prompt={transcript.pendingPrompt}
-              busy={promptResponseBusy}
-              error={promptResponseError}
-              onRespond={respondToPendingPrompt}
-            />
+            <div ref={pendingPromptRef}>
+              <InteractivePromptCard
+                key={transcript.pendingPrompt.promptId}
+                prompt={transcript.pendingPrompt}
+                busy={promptResponseBusy}
+                error={promptResponseError}
+                onRespond={respondToPendingPrompt}
+              />
+            </div>
           ) : null}
 
           {(connected || demoMode) && !editing ? (

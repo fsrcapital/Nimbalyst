@@ -5,6 +5,7 @@ import com.google.gson.JsonParser
 import com.nimbalyst.app.crypto.CryptoManager
 import com.nimbalyst.app.data.PendingExecution
 import com.nimbalyst.app.data.SessionEntity
+import com.nimbalyst.app.data.hasPendingInteractivePrompt
 import com.nimbalyst.app.data.transcriptSyncDisabled
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -123,5 +124,22 @@ class SessionEntryDecoderTest {
         // A blob that omits it, or sets it false, clears it.
         assertFalse(decode(entryJson(blob("""{"phase":"planning"}""")), withheld).transcriptSyncDisabled)
         assertFalse(decode(entryJson(blob("""{"transcriptSyncDisabled":false}""")), withheld).transcriptSyncDisabled)
+    }
+
+    @Test
+    fun `waiting for user input follows desktop metadata independently of queued messages`() {
+        fun pendingBlob(pending: Boolean): String {
+            val blob = crypto.encrypt("""{"hasPendingPrompt":$pending}""")
+            return ""","encryptedClientMetadata":"${blob.encrypted}","clientMetadataIv":"${blob.iv}""""
+        }
+
+        val queued = decode(entryJson(""","queuedPromptCount":1"""))
+        assertTrue(queued.hasQueuedPrompts)
+        assertFalse(queued.hasPendingInteractivePrompt)
+
+        val waiting = decode(entryJson(pendingBlob(true)), queued)
+        assertTrue(waiting.hasPendingInteractivePrompt)
+        assertTrue(decode(entryJson(), waiting).hasPendingInteractivePrompt)
+        assertFalse(decode(entryJson(pendingBlob(false)), waiting).hasPendingInteractivePrompt)
     }
 }

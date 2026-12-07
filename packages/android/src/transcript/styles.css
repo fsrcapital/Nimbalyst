@@ -73,6 +73,10 @@ body {
   overflow: hidden;
 }
 
+.rich-transcript-question-button {
+  min-height: 48px;
+}
+
 /* Allow text selection inside message content */
 .select-text {
   -webkit-user-select: text;

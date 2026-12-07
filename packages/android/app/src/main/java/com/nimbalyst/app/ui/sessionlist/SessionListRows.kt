@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import com.nimbalyst.app.R
 import com.nimbalyst.app.data.SessionEntity
 import com.nimbalyst.app.data.transcriptSyncDisabled
+import com.nimbalyst.app.data.hasPendingInteractivePrompt
 import com.nimbalyst.app.ui.components.ContextUsageBadge
 import com.nimbalyst.app.ui.components.PhaseBadge
 import com.nimbalyst.app.ui.components.ProviderBadge
@@ -100,11 +101,12 @@ internal fun SessionRow(
                         modifier = Modifier.size(12.dp)
                     )
                 }
-                // A queued prompt is actionable, so it outranks the spinner (iOS order).
-                if (session.hasQueuedPrompts) {
+                val needsInput = session.hasPendingInteractivePrompt
+                if (needsInput || session.hasQueuedPrompts) {
+                    val description = if (needsInput) R.string.session_waiting_for_your_input else R.string.session_list_queued_indicator
                     Icon(
                         Icons.Default.Schedule,
-                        contentDescription = stringResource(R.string.session_list_queued_indicator),
+                        contentDescription = stringResource(description),
                         tint = WaitingColor,
                         modifier = Modifier.size(14.dp)
                     )

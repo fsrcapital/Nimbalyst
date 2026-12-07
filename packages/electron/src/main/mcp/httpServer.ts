@@ -33,6 +33,7 @@ import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AI
 import { getCredentials } from "../services/CredentialService";
 import { loadViewMessages } from "../utils/transcriptHelpers";
 import { serializeRemotePendingPrompt, serializeRemoteTranscript } from "./remoteTranscript";
+import { getLiveRemoteInteractivePrompt } from "./tools/interactivePromptLiveness";
 import { resolveRemoteGitLocation } from "./remoteSession";
 import { getDatabase } from "../database/initialize";
 import { createWorktreeStore } from "../services/WorktreeStore";
@@ -215,7 +216,7 @@ function parseToolJson(value: string): unknown {
   }
 }
 
-const remoteGatewayDependencies: RemoteGatewayDependencies = {
+const remoteGatewayDependencies = {
   getToken: () => deriveRemoteGatewayToken(getCredentials().encryptionKeySeed),
   listWorkspaces: async () => listRemoteGatewayWorkspaces(),
   listSessions: async (workspacePath) => {
@@ -334,8 +335,32 @@ const remoteGatewayDependencies: RemoteGatewayDependencies = {
   getWebPushPublicKey,
   subscribeWebPush,
   unsubscribeWebPush,
-};
-const routeRemoteGatewayRequest = createRemoteGatewayRouter(remoteGatewayDependencies);
+} satisfies RemoteGatewayDependencies;
+const routeRemoteGatewayRequest = createRemoteGatewayRouter({
+  ...remoteGatewayDependencies,
+  getTranscript: async (workspacePath, sessionId) => {
+    const transcript = await remoteGatewayDependencies.getTranscript(workspacePath, sessionId);
+    const structuredInput = getLiveRemoteInteractivePrompt(sessionId, 'request_user_input_request');
+    return {
+      ...transcript,
+      pendingPrompt: transcript.pendingPrompt ?? serializeRemotePendingPrompt(structuredInput),
+    };
+  },
+  respondToPrompt: async (workspacePath, input) => {
+    if (input.promptType !== 'request_user_input_request') {
+      return remoteGatewayDependencies.respondToPrompt(workspacePath, input);
+    }
+    const session = await AISessionsRepository.get(input.sessionId);
+    if (!session || session.workspacePath !== workspacePath) {
+      throw new Error(`Session ${input.sessionId} not found.`);
+    }
+    const pending = getLiveRemoteInteractivePrompt(input.sessionId, 'request_user_input_request');
+    if (pending?.promptId !== input.promptId || !await pending.respond(input.response)) {
+      throw new Error('This form is no longer waiting for an answer.');
+    }
+    return { sessionId: input.sessionId, promptId: input.promptId, success: true };
+  },
+});
 const handleBotGatewayHttp = createBotGatewayHttpHandler(getBotAccess, (bot) => ({
   ...remoteGatewayDependencies,
   createSession: (workspacePath, input, onCreated) => MetaAgentService.getInstance().createRemoteSession(workspacePath, input, {

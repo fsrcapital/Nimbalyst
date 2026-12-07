@@ -21,16 +21,25 @@
 // registering an MCP waiter, so the reconcile pairs this with a
 // session-is-tracked-in-memory check rather than trusting it alone.
 
+import type { RequestUserInputArgs } from '@nimbalyst/runtime/ai/server/providers/shared/requestUserInputTypes';
+
 /** Per-session count of interactive prompts currently blocking a turn. */
 const liveInteractivePrompts = new Map<string, number>();
 
-export interface LiveRemoteInteractivePrompt {
+interface LiveRemotePromptIdentity {
   id: string;
   promptId: string;
-  promptType: 'ask_user_question_request';
   createdAt: number;
-  content: Record<string, unknown>;
 }
+
+export type LiveRemoteInteractivePrompt = LiveRemotePromptIdentity & ({
+  promptType: 'ask_user_question_request';
+  content: Record<string, unknown>;
+} | {
+  promptType: 'request_user_input_request';
+  content: RequestUserInputArgs;
+  respond(response: Record<string, unknown>): Promise<boolean>;
+});
 
 /**
  * Live prompt details that remote clients need before a provider has persisted
@@ -94,10 +103,13 @@ export function clearLiveRemoteInteractivePrompt(
 }
 
 /** Return the oldest live prompt for a session, matching durable prompt order. */
-export function getLiveRemoteInteractivePrompt(
+export function getLiveRemoteInteractivePrompt<T extends LiveRemoteInteractivePrompt['promptType']>(
   sessionKey: string,
-): LiveRemoteInteractivePrompt | null {
+  promptType: T,
+): Extract<LiveRemoteInteractivePrompt, { promptType: T }> | null {
   const prompts = liveRemoteInteractivePrompts.get(sessionKey);
   if (!prompts || prompts.size === 0) return null;
-  return [...prompts.values()].sort((left, right) => left.createdAt - right.createdAt)[0] ?? null;
+  return [...prompts.values()]
+    .filter((prompt): prompt is Extract<LiveRemoteInteractivePrompt, { promptType: T }> => prompt.promptType === promptType)
+    .sort((left, right) => left.createdAt - right.createdAt)[0] ?? null;
 }

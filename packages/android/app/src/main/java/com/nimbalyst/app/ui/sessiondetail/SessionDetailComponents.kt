@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import com.nimbalyst.app.R
 import com.nimbalyst.app.data.QueuedPromptEntity
 import com.nimbalyst.app.data.SessionEntity
+import com.nimbalyst.app.data.hasPendingInteractivePrompt
 import com.nimbalyst.app.ui.components.ContextUsageBar
 import com.nimbalyst.app.ui.components.ModelLabel
 import com.nimbalyst.app.ui.theme.NimbalystColors
@@ -62,7 +63,8 @@ internal fun SessionEntity.contextUsagePercent(): Int? {
 @Composable
 fun SessionStatusBar(session: SessionEntity, modifier: Modifier = Modifier) {
     val percent = session.contextUsagePercent()
-    if (!session.isExecuting && !session.hasQueuedPrompts && percent == null) return
+    val needsInput = session.hasPendingInteractivePrompt
+    if (!session.isExecuting && !session.hasQueuedPrompts && !needsInput && percent == null) return
 
     Row(
         modifier = modifier
@@ -72,8 +74,9 @@ fun SessionStatusBar(session: SessionEntity, modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (session.hasQueuedPrompts) {
-            StatusLabel(stringResource(R.string.session_detail_waiting)) {
+        if (needsInput || session.hasQueuedPrompts) {
+            val label = if (needsInput) R.string.session_waiting_for_your_input else R.string.session_detail_waiting
+            StatusLabel(stringResource(label)) {
                 Icon(
                     Icons.Filled.Schedule,
                     contentDescription = null,

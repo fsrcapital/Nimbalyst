@@ -137,6 +137,7 @@ describe('bot gateway', () => {
     const respond = (promptType: string, promptId = 'question-1') => s.request('/prompts/respond', { workspacePath: '/project', sessionId: 'session-1', promptType, promptId, response: { answers: { Choice: 'A' } } });
     expect((await respond('permission_request')).status).toBe(403);
     expect((await respond('exit_plan_mode_request')).status).toBe(403);
+    expect((await respond('request_user_input_request')).status).toBe(403);
     expect((await respond('ask_user_question_request')).status).toBe(409);
     vi.mocked(s.deps.getTranscript).mockResolvedValue({ pendingPrompt: { promptType: 'ask_user_question_request', promptId: 'question-1' } });
     expect((await respond('ask_user_question_request', 'stale')).status).toBe(409);

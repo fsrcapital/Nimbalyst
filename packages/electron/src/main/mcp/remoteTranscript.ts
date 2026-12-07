@@ -1,4 +1,5 @@
 import type { TranscriptViewMessage } from '@nimbalyst/runtime/ai/server/types';
+import type { RequestUserInputArgs } from '@nimbalyst/runtime/ai/server/providers/shared/requestUserInputTypes';
 
 export type RemoteTranscriptKind = 'user' | 'assistant' | 'system' | 'tool' | 'interactive';
 
@@ -46,6 +47,12 @@ export type RemotePendingPrompt =
       promptType: 'exit_plan_mode_request';
       createdAt: number;
       planFilePath?: string;
+    }
+  | {
+      promptId: string;
+      promptType: 'request_user_input_request';
+      createdAt: number;
+      form: RequestUserInputArgs;
     };
 
 const MAX_MESSAGES = 120;
@@ -114,6 +121,21 @@ export function serializeRemotePendingPrompt(value: unknown): RemotePendingPromp
   if (promptType === 'exit_plan_mode_request') {
     const planFilePath = shortText(content.planFilePath, 4_000);
     return { promptId, promptType, createdAt, ...(planFilePath ? { planFilePath } : {}) };
+  }
+
+  if (promptType === 'request_user_input_request' && Array.isArray(content.fields) && content.fields.length > 0) {
+    return {
+      promptId,
+      promptType,
+      createdAt,
+      form: {
+        title: shortText(content.title, 500),
+        intro: shortText(content.intro, 8_000),
+        fields: content.fields,
+        submitLabel: shortText(content.submitLabel, 100),
+        cancelLabel: shortText(content.cancelLabel, 100),
+      },
+    };
   }
 
   return null;

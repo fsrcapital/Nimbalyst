@@ -1,4 +1,5 @@
 import type { PairingAccount, RemoteGatewayPairing } from "./pairing";
+import type { RequestUserInputArgs } from "../../runtime/src/ai/server/providers/shared/requestUserInputTypes";
 
 export type GatewayWorkspace = { path: string; name: string };
 
@@ -66,6 +67,12 @@ export type GatewayPendingPrompt =
       promptType: "exit_plan_mode_request";
       createdAt: number;
       planFilePath?: string;
+    }
+  | {
+      promptId: string;
+      promptType: "request_user_input_request";
+      createdAt: number;
+      form: RequestUserInputArgs;
     };
 
 export type GatewayTranscript = {
