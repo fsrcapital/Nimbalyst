@@ -154,24 +154,41 @@ final class PagesWebViewTests: XCTestCase {
         return false
     }
 
-    private func openReady(_ harness: Harness) async throws {
-        harness.controller.open(wiki)
-        // The first simulator WebKit process can take minutes to start on a cold runner.
-        let ready = await waitUntil(300) { harness.controller.bridgeReady && harness.controller.title == "Fixture Page" }
-        guard ready else {
+    private static var isFirstWebView = true
+
+    private func makeReadyHarness() async throws -> Harness {
+        // On a cold simulator, Launch Services can time out in the first WebContent
+        // process. Waiting longer on that view does not finish the navigation.
+        var canReplaceColdView = Self.isFirstWebView
+        Self.isFirstWebView = false
+        while true {
+            let harness = Harness()
+            let controller = harness.controller!
+            controller.open(wiki)
+            let ready = await waitUntil(canReplaceColdView ? 90 : 30) {
+                controller.bridgeReady && controller.title == "Fixture Page"
+            }
+            if ready { return harness }
+            let phase = controller.phase
+            let title = controller.title
+            let stalledBeforeBridge = phase == .loading && !controller.bridgeReady
+            controller.tearDown()
+            if canReplaceColdView && stalledBeforeBridge {
+                canReplaceColdView = false
+                continue
+            }
             throw NSError(domain: "PagesWebViewTests", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Fixture failed to load: phase=\(harness.controller.phase) title=\(harness.controller.title)"
+                NSLocalizedDescriptionKey: "Fixture failed to load: phase=\(phase) title=\(title)"
             ])
         }
     }
 
     func testFixturePageSpeaksTheBridge() async throws {
-        let harness = Harness()
+        let harness = try await makeReadyHarness()
         let controller = harness.controller!
         defer { controller.tearDown() }
 
         // ready + route: native title from the console.
-        try await openReady(harness)
         XCTAssertEqual(controller.phase, .ready)
         XCTAssertEqual(harness.loads.map(\.absoluteString), ["https://console.nimbalyst.com/org/organization-fixture/project/p1/wiki"])
 
@@ -217,9 +234,8 @@ final class PagesWebViewTests: XCTestCase {
     // R2-W1: a web view bound to a previous selection never receives a session,
     // even when the selection changes while its request is being answered.
     func testSessionForAPreviousSelectionIsNeverDelivered() async throws {
-        let harness = Harness()
+        let harness = try await makeReadyHarness()
         defer { harness.controller.tearDown() }
-        try await openReady(harness)
         // Re-pairing (same account id, new generation) lands during the JWT read.
         harness.duringJwtRead = { [unowned harness] in
             harness.account = ConsoleAccountContext(accountId: "acct", apiBase: URL(string: "https://sync.example")!, generation: 2)
@@ -234,10 +250,9 @@ final class PagesWebViewTests: XCTestCase {
     // R2-W3: teardown cancels bridge work in flight and lets the controller (and
     // its WKWebView, which pins the data store) go, so the store can be removed.
     func testTearDownReleasesTheWebViewWithWorkInFlight() async throws {
-        var harness: Harness? = Harness()
+        var harness: Harness? = try await makeReadyHarness()
         var entered = false
         harness!.duringJwtRead = { entered = true; try? await Task.sleep(for: .seconds(30)) }
-        try await openReady(harness!)
         _ = try await harness!.js("window.webkit.messageHandlers.nimbalystConsole.postMessage({type:'sessionExpired', requestId:'r1', orgId:null}); 1")
         let started = await waitUntil { entered }
         XCTAssertTrue(started)
@@ -254,12 +269,11 @@ final class PagesWebViewTests: XCTestCase {
     // R2-W4: replacing the page with unacknowledged edits flushes first, then asks;
     // "Keep Editing" hands back the page still shown, "Leave" discards and loads.
     func testReplacingThePageGoesThroughTheLeaveGuard() async throws {
-        let harness = Harness()
+        let harness = try await makeReadyHarness()
         let controller = harness.controller!
         let discards = DiscardRecorder()
         controller.webView.configuration.userContentController.add(discards, name: "fixtureDiscard")
         defer { controller.tearDown() }
-        try await openReady(harness)
 
         // Edits the server acknowledges on flush: the replacement just happens.
         controller.handle(.editState(editing: true, unsynced: true))
@@ -301,10 +315,9 @@ final class PagesWebViewTests: XCTestCase {
     // (a page-started full navigation, a nimbalyst://console link) go through
     // the same guard, and load nothing until the reader answers.
     func testEveryDocumentReplacingLoadGoesThroughTheGuard() async throws {
-        let harness = Harness()
+        let harness = try await makeReadyHarness()
         let controller = harness.controller!
         defer { controller.tearDown() }
-        try await openReady(harness)
         _ = try await harness.js("window.__flushStatus = 'timed-out'; 1")
         controller.handle(.editState(editing: true, unsynced: true))
         let loadsBefore = harness.loads.count
@@ -334,10 +347,9 @@ final class PagesWebViewTests: XCTestCase {
     // R2-W7: select B with unsynced edits, then C before B's flush returns.
     // B's late answer must neither load nor ask over C.
     func testAStaleLeaveRequestNeverActsAfterANewerOne() async throws {
-        let harness = Harness()
+        let harness = try await makeReadyHarness()
         let controller = harness.controller!
         defer { controller.tearDown() }
-        try await openReady(harness)
         _ = try await harness.js("""
             window.__beforeFlush = () => new Promise(resolve => {
                 window.__beforeFlush = () => { resolve(); };
@@ -364,10 +376,9 @@ final class PagesWebViewTests: XCTestCase {
     // executes. If the asking document was replaced while minting, the new
     // document (same origin, different nonce) gets nothing.
     func testSessionIsDeliveredOnlyIntoTheDocumentThatAsked() async throws {
-        let harness = Harness()
+        let harness = try await makeReadyHarness()
         let controller = harness.controller!
         defer { controller.tearDown() }
-        try await openReady(harness)
         let firstNonce = try XCTUnwrap(controller.documentNonce)
         MintStub.delay = 0.5
         _ = try await harness.js("window.webkit.messageHandlers.nimbalystConsole.postMessage({type:'requestSession', requestId:'r1', orgId:'organization-fixture'}); 1")
