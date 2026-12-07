@@ -77,11 +77,16 @@ data class SessionEntity(
  * without the flag reads false, and a republished blob carries it unchanged.
  */
 val SessionEntity.transcriptSyncDisabled: Boolean
-    get() {
-        val json = clientMetadataJson ?: return false
-        // Most blobs never carry the key; skip the parse for them.
-        if (!json.contains("transcriptSyncDisabled")) return false
-        return runCatching {
-            JsonParser.parseString(json).asJsonObject.get("transcriptSyncDisabled")?.takeIf { it.isJsonPrimitive }?.asBoolean
-        }.getOrNull() ?: false
-    }
+    get() = clientMetadataFlag("transcriptSyncDisabled")
+
+/** The desktop is waiting on a question or approval before it can continue. */
+val SessionEntity.hasPendingInteractivePrompt: Boolean
+    get() = clientMetadataFlag("hasPendingPrompt")
+
+private fun SessionEntity.clientMetadataFlag(key: String): Boolean {
+    val json = clientMetadataJson ?: return false
+    if (!json.contains(key)) return false
+    return runCatching {
+        JsonParser.parseString(json).asJsonObject.get(key)?.takeIf { it.isJsonPrimitive }?.asBoolean
+    }.getOrNull() ?: false
+}

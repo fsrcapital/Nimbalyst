@@ -69,7 +69,7 @@ Current implementation:
 3. The MCP handler waits on:
    - exact channel: `request-user-input-response:<sessionId>:<promptId>`
    - fallback channel: `request-user-input-response:<sessionId>:__fallback__`
-4. The transcript renders the prompt from the tool call. Draft edits live in renderer state keyed by the tool call id, but completion is determined by durable transcript/result state.
+4. The transcript renders the prompt from the tool call. Claude Code and Codex code-mode forms publish a durable tool-use row as soon as the MCP handler opens the prompt, so a synced mobile transcript can render the form while the call is waiting. Claude's later provider row is deduplicated by the tool-use ID. Draft edits live in renderer state keyed by the tool call id, and durable transcript/result state determines completion.
 5. On submit or cancel, the renderer or mobile client sends `messages:respond-to-prompt`.
 6. `SessionHandlers.ts` persists a `request_user_input_response` row with:
    - `promptId`
@@ -80,6 +80,10 @@ Current implementation:
    - first by exact waiter channels for all known aliases
    - then by the session-scoped fallback channel if no exact waiter exists
 8. The MCP waiter resolves from IPC immediately when possible, or from DB polling if IPC was dropped.
+
+## Paired Mobile Web
+
+The paired web gateway includes a live structured form in the transcript response as `pendingPrompt` with `promptType: "request_user_input_request"`, the owning `promptId`, and the original field definitions in `form`. The browser posts the same prompt type and ID to `/remote/v1/prompts/respond` with `response: { answers }` or `response: { cancelled: true }`. The gateway checks the paired workspace and delivers directly to that live form's waiter. An expired or already-settled form cannot deliver an answer to another request. Dedicated bot credentials retain their existing simple-question response contract.
 
 ## Why The Session Fallback Channel Exists
 

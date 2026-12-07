@@ -49,6 +49,7 @@ import {
   countPendingInteractiveWaiters,
   getRequestUserInputFallbackResponseChannel,
   getRequestUserInputResponseChannel,
+  isClaudeCodeToolUseId,
   notePendingInteractiveWaiter,
   shouldSettleFromSessionFallback,
 } from "./interactivePromptFallback";
@@ -1477,14 +1478,13 @@ export async function handleRequestUserInput(
     void setSessionPendingPrompt(sessionId, true, "decision");
   }
 
-  // The external CLI can block before proxy observation writes its assembled
-  // assistant turn. Persist the form immediately so the durable transcript
-  // always has a response surface. A later proxy turn reuses the same id and is
-  // deduplicated by ClaudeCodeRawParser.
-  // Codex code-mode MCP calls also need their own row: the enclosing exec
-  // event has no standalone form for the mobile transcript to render.
+  // Claude can reach the MCP handler before its SDK or CLI transcript writer
+  // delivers the assembled tool use. Publish the form now so synced clients
+  // have it while the turn is blocked. ClaudeCodeRawParser deduplicates the
+  // later provider row with the same ID. Codex code mode also needs this row
+  // because the enclosing exec event does not carry the standalone form.
   const isCliSession = sessionId ? await isClaudeCliSession(sessionId) : false;
-  if (sessionId && (isCliSession || promptId.startsWith('exec-'))) {
+  if (sessionId && (isCliSession || isClaudeCodeToolUseId(promptId) || promptId.startsWith('exec-'))) {
     await persistInteractivePromptToolUse({
       sessionId,
       toolUseId: promptId,
@@ -1558,7 +1558,10 @@ export async function handleRequestUserInput(
         kind: 'request_user_input',
         reason,
       });
-      if (sessionId) clearLiveInteractivePrompt(sessionId);
+      if (sessionId) {
+        clearLiveInteractivePrompt(sessionId);
+        clearLiveRemoteInteractivePrompt(sessionId, promptId);
+      }
 
       console.log(
         `[MCP Server] PromptForUserInput settled via ${source}: promptId=${promptId}, cancelled=${result?.cancelled}`,
@@ -1726,6 +1729,29 @@ export async function handleRequestUserInput(
 
     ipcMain.on(responseChannel, onResponse);
     ipcMain.on(fallbackResponseChannel, onFallbackResponse);
+
+    if (sessionId) {
+      noteLiveRemoteInteractivePrompt(sessionId, {
+        id: promptId,
+        promptId,
+        promptType: 'request_user_input_request',
+        createdAt: responseNotBefore,
+        content: args,
+        async respond(response) {
+          if (settled) return false;
+          const cancelled = response.cancelled === true;
+          const answers = response.answers as Record<string, unknown> | undefined;
+          if (!cancelled && (!answers || typeof answers !== 'object' || Array.isArray(answers)
+            || fields.some((field: { id: string; type: string }) =>
+              !Object.hasOwn(answers, field.id)
+              || (answers[field.id] as { type?: unknown } | null)?.type !== field.type))) {
+            throw new Error('Submit an answer for each field.');
+          }
+          await settle({ answers, cancelled, respondedBy: 'mobile' }, 'web');
+          return true;
+        },
+      });
+    }
 
     // #1341 / NIM-2607: heartbeat the call so the client's idle watchdog leaves
     // the form alone, and settle as cancelled if the client abandons it.

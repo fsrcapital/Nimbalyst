@@ -93,6 +93,9 @@ import { ipcMain } from "electron";
 import { handleAskUserQuestion } from "../tools/askUserQuestionHandler";
 import { handleRequestUserInput } from '../tools/interactiveToolHandlers';
 import { projectRawMessagesToViewMessages } from '@nimbalyst/runtime/ai/server/transcript/projectRawMessages';
+import { shouldSyncMessageForSessionRoom, truncateContentForSync } from '@nimbalyst/runtime/sync/syncContentTruncator';
+import { getLiveRemoteInteractivePrompt } from '../tools/interactivePromptLiveness';
+import { serializeRemotePendingPrompt } from '../remoteTranscript';
 import { registerSessionPromptResponseHandler } from "../../ipc/sessionPromptResponseHandler";
 import { registerInteractivePromptHandlers } from "../../services/ai/ipc/registerInteractivePromptHandlers";
 
@@ -482,4 +485,107 @@ describe("Codex first answer delivery", () => {
       expect(mocks.queueCreate).toHaveBeenCalledTimes(1);
     }
   );
+});
+
+describe('Claude structured forms on mobile', () => {
+  it.each([false, true])('delivers the paired web form to its waiting call (cancelled: %s)', async (cancelled) => {
+    const promptId = 'toolu_web_form';
+    const input = {
+      title: 'Review changes',
+      intro: 'Choose the changes to keep.',
+      submitLabel: 'Keep selected',
+      fields: [{
+        type: 'multiSelect',
+        id: 'changes',
+        label: 'Changes',
+        items: [{ id: 'first', title: 'First change', defaultChecked: true }],
+      }],
+    };
+    const answers = { changes: { type: 'multiSelect', selectedIds: ['first'] } };
+    const channel = `request-user-input-response:session:${promptId}`;
+    const pending = handleRequestUserInput(input, 'session', undefined, {
+      params: { _meta: { 'claudecode/toolUseId': promptId } },
+    });
+    const loadForm = () => getLiveRemoteInteractivePrompt('session', 'request_user_input_request');
+    try {
+      await vi.waitFor(() => expect(loadForm()?.promptId).toBe(promptId));
+      const form = loadForm()!;
+      expect(serializeRemotePendingPrompt(form)).toMatchObject({
+        promptId,
+        promptType: 'request_user_input_request',
+        form: input,
+      });
+      await expect(form.respond({ answers: {} })).rejects.toThrow('Submit an answer for each field');
+      expect(loadForm()).toBe(form);
+      await expect(Promise.all([form.respond({ answers, cancelled }), form.respond({ cancelled: true })]))
+        .resolves.toEqual([true, false]);
+      expect(JSON.parse((await pending).content[0].text)).toMatchObject(
+        cancelled ? { cancelled: true, respondedBy: 'mobile' } : { answers, respondedBy: 'mobile' },
+      );
+      expect(loadForm()).toBeNull();
+    } finally {
+      ipcMain.emit(channel, {}, { cancelled: true });
+      await pending;
+    }
+  });
+
+  it('publishes the checklist before the SDK tool-use row and reuses its ID to deliver a mobile answer', async () => {
+    mocks.get.mockResolvedValueOnce({
+      id: 'session',
+      provider: 'claude-code',
+      workspacePath: '/workspace',
+    });
+    const promptId = 'toolu_checklist';
+    const input = {
+      title: 'Review completed items',
+      fields: [{
+        type: 'multiSelect',
+        id: 'items',
+        label: 'Items to mark complete',
+        items: [{ id: 'one', title: 'First item', defaultChecked: true }, { id: 'two', title: 'Second item' }],
+      }],
+    };
+    const answers = { items: { type: 'multiSelect', selectedIds: ['one', 'two'] } };
+    const channel = `request-user-input-response:session:${promptId}`;
+    const pending = handleRequestUserInput(input, 'session', undefined, {
+      params: { _meta: { 'claudecode/toolUseId': promptId } },
+    });
+    const projectOnMobile = () => projectRawMessagesToViewMessages(
+      mocks.rows
+        .filter(row => shouldSyncMessageForSessionRoom(row.source, row.metadata, row.content, row.hidden))
+        .map((row, index) => ({
+          ...row,
+          id: index + 1,
+          content: truncateContentForSync(row.content, row.source).content,
+        })),
+      'claude-code',
+    );
+    try {
+      await vi.waitFor(() => expect(ipcMain.listenerCount(channel)).toBe(1));
+      expect((await projectOnMobile()).flatMap(message => message.toolCall ?? [])).toMatchObject([
+        { providerToolCallId: promptId, arguments: input, status: 'running' },
+      ]);
+
+      mocks.rows.push({
+        sessionId: 'session',
+        source: 'claude-code',
+        direction: 'output',
+        createdAt: new Date(),
+        content: JSON.stringify({
+          type: 'assistant',
+          message: { content: [{ type: 'tool_use', id: promptId, name: 'mcp__nimbalyst__PromptForUserInput', input }] },
+        }),
+      });
+      expect((await projectOnMobile()).filter(message => message.toolCall)).toHaveLength(1);
+
+      ipcMain.emit(channel, {}, { answers, respondedBy: 'mobile' });
+      expect(JSON.parse((await pending).content[0].text)).toMatchObject({ answers, respondedBy: 'mobile' });
+      expect((await projectOnMobile()).flatMap(message => message.toolCall ?? [])).toMatchObject([
+        { providerToolCallId: promptId, status: 'completed' },
+      ]);
+    } finally {
+      ipcMain.emit(channel, {}, { cancelled: true });
+      await pending;
+    }
+  });
 });

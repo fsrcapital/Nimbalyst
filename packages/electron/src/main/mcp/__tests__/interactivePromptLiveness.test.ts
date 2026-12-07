@@ -84,10 +84,10 @@ describe('interactivePromptLiveness (NIM-2208)', () => {
 
     noteLiveRemoteInteractivePrompt('s1', prompt);
 
-    expect(getLiveRemoteInteractivePrompt('s1')).toEqual(prompt);
-    expect(getLiveRemoteInteractivePrompt('s2')).toBeNull();
+    expect(getLiveRemoteInteractivePrompt('s1', 'ask_user_question_request')).toEqual(prompt);
+    expect(getLiveRemoteInteractivePrompt('s2', 'ask_user_question_request')).toBeNull();
 
     clearLiveRemoteInteractivePrompt('s1', prompt.promptId);
-    expect(getLiveRemoteInteractivePrompt('s1')).toBeNull();
+    expect(getLiveRemoteInteractivePrompt('s1', 'ask_user_question_request')).toBeNull();
   });
 });

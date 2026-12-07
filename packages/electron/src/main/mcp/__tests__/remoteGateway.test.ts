@@ -43,6 +43,24 @@ function dependencies(): RemoteGatewayDependencies {
 }
 
 describe('remote gateway', () => {
+  it('forwards typed form answers through the authenticated phone route', async () => {
+    const deps = dependencies();
+    const router = createRemoteGatewayRouter(deps);
+    const body = {
+      workspacePath: 'C:\\Code\\Nimbalyst',
+      sessionId: 'session-1',
+      promptId: 'form-1',
+      promptType: 'request_user_input_request',
+      response: { answers: { review: { type: 'multiSelect', selectedIds: ['one', 'three'] } } },
+    };
+    await expect(router({
+      method: 'POST', pathname: '/remote/v1/prompts/respond', origin: allowedOrigin,
+      token: deriveRemoteGatewayToken(seed), body,
+    })).resolves.toMatchObject({ status: 200 });
+    const { workspacePath, ...input } = body;
+    expect(deps.respondToPrompt).toHaveBeenCalledWith(workspacePath, input);
+  });
+
   it('derives a stable, domain-separated bearer token from the pairing seed', () => {
     expect(deriveRemoteGatewayToken(seed)).toMatch(/^[a-f0-9]{64}$/);
     expect(deriveRemoteGatewayToken(seed)).toBe(deriveRemoteGatewayToken(seed));

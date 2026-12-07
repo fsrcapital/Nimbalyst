@@ -1650,7 +1650,7 @@ export class MetaAgentService {
     // until after the MCP call finishes, so expose the handler's live projection
     // while it is blocked. Durable transcript reconstruction remains the
     // restart-safe fallback for providers that persist the request up front.
-    const livePrompt = getLiveRemoteInteractivePrompt(sessionId);
+    const livePrompt = getLiveRemoteInteractivePrompt(sessionId, 'ask_user_question_request');
     if (livePrompt) return livePrompt;
 
     // Interactive prompts are persisted in several provider-specific formats:

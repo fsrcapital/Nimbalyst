@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from 'crypto';
+import type { RemotePendingPrompt } from './remoteTranscript';
 
 export const REMOTE_GATEWAY_PREFIX = '/remote/v1';
 export const REMOTE_GATEWAY_ALLOWED_ORIGINS = new Set([
@@ -37,7 +38,7 @@ export interface RemoteGatewayDependencies {
     input: {
       sessionId: string;
       promptId: string;
-      promptType: 'permission_request' | 'ask_user_question_request' | 'exit_plan_mode_request';
+      promptType: RemotePendingPrompt['promptType'];
       response: Record<string, unknown>;
     },
   ): Promise<unknown>;
@@ -78,6 +79,7 @@ const promptTypes = new Set([
   'permission_request',
   'ask_user_question_request',
   'exit_plan_mode_request',
+  'request_user_input_request',
 ]);
 
 const attentionReasons = new Set([
@@ -278,7 +280,7 @@ export async function dispatchRemoteGatewayRequest(
           body: await deps.respondToPrompt(workspacePath, {
             sessionId: requiredString(body.sessionId, 'sessionId'),
             promptId: requiredString(body.promptId, 'promptId'),
-            promptType: promptType as 'permission_request' | 'ask_user_question_request' | 'exit_plan_mode_request',
+            promptType: promptType as RemotePendingPrompt['promptType'],
             response: record(body.response),
           }),
         };

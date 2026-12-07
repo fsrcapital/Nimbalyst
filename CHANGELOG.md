@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- Answer agent checklists and other structured prompts from Android and the paired web app, with a clear indication when the session is waiting for your input.
 
 ### Changed
 <!-- Changes to existing functionality go here -->

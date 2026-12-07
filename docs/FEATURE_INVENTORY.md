@@ -309,7 +309,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 
 - Installable mobile command-center PWA paired to a desktop workspace
 - Browse workspace session hierarchies and transcripts, see live execution/subagent state, and filter sessions that need attention
-- Start desktop-backed Claude or Codex sessions (including isolated worktrees), send follow-up prompts, cancel running work, and answer permission, plan-approval, and question prompts
+- Start desktop-backed Claude or Codex sessions (including isolated worktrees), send follow-up prompts, cancel running work, and answer permissions, plan approvals, questions, and structured forms such as checklists and editable drafts
 - Edit session phase and personal workflow metadata (notes, next action, waiting-on context, and attention reasons), with web push notifications for waiting sessions
 - Enable or disable desktop-managed prompt-cache warming from the session workflow form; the desktop must remain running for automatic refreshes
 
@@ -338,7 +338,7 @@ Companion app; pairs with a desktop over encrypted sync. Voice mode is not inclu
 - Cancel running sessions, archive/unarchive, and move sessions into workstreams
 - Project Actions from the composer
 - Submit prompts with image attachments
-- Answer interactive prompts (tool permissions, questions, plan approvals) from mobile
+- Answer interactive prompts from the phone, including tool permissions, questions, plan approvals, and structured forms such as preselected checklists. The session shows when it is waiting for your input, and Jump to question opens the pending form in the transcript
 - Queued prompt management
 - Push notifications for agent/session updates, with tap-to-open routing and an in-app toggle
 - In-app account deletion (permanently removes the account and all synced data)
