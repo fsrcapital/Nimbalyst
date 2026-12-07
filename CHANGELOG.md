@@ -10,15 +10,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- Setting in Settings > Advanced to send AI chat messages with Cmd+Enter (Ctrl+Enter on Windows and Linux) instead of Enter, so Enter inserts a new line.
+- Settings > Gemini can sign in with Google, switch Google accounts, and sign out, and the Gemini usage popover shows the signed-in account (#2044).
 
 ### Changed
 <!-- Changes to existing functionality go here -->
 
 ### Fixed
 <!-- Bug fixes go here -->
+- The desktop no longer tries to store a prompt queued from the phone for a session it does not have, which failed with a FOREIGN KEY error on every sync. When sync still lists a deleted session as hosted by that desktop, the desktop sends the delete again so the phone removes the session and its queued prompt (#2064).
+- Local wiki documents in Tracker can open Windows drive-letter and network-share paths without prepending the project folder (#2053).
 - Commit proposals on Windows can commit staged case-only renames when both spellings are selected (#2031).
 - Reports and status updates can now start a turn in an idle session after a batching delay, without opening its tab (#2024).
 - The session list updates its keepalive indicator and next refresh time as soon as the setting changes.
+- A scheduled wakeup that fires while its session is busy now replaces any earlier wakeup still waiting in the queue, and is delivered together with the messages queued behind it. Repeat reports from one session to a busy session now collect in a single queued message.
+- On Windows, when installing an update leaves the old version in place, the next Relaunch opens the installer window so its prompts and errors are visible, instead of repeating the same hidden install on every launch (#2059).
+- With more than 16 sessions in use, a new message in a running session could make the desktop re-send that session's whole transcript, event by event, to every window. The windows showing the session now reload it once instead. In a 4,500-row test session, one new message went from 6,502 sends per window to none. Reported as chat input lag while several sessions stream (#2063).
 
 ### Removed
 <!-- Removed features go here -->
@@ -40,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- Bug fixes go here -->
 - Opening an MP4 tab and returning to the app no longer loads the entire video into memory for tab bookkeeping (#2035).
 - Moving an older session with sync enabled no longer blocks subsequent changes to the session tree.
+- Long lines in a created-file preview now scroll horizontally inside the card (#1723).
 - Session title search in the sidebar now also matches sessions nested under a parent session, and opens the parents above each match until the search is cleared (#2007).
 - AI actions with non-Latin headings in `ai-actions.md` remain separate actions instead of being dropped as duplicates (#1565).
 - Gemini models no longer disappear from the model picker when settings carry an outdated list of Gemini model IDs (#2016).

@@ -104,6 +104,7 @@ import { isCommitProposalInFlight } from '@nimbalyst/runtime/ai/server/commitPro
 import { deferInterruptDuringCommit, deferUserSendNowDuringCommit } from './commitInterruptDeferral';
 import { ensureClaudeCliSession } from './claudeCliLauncherSingleton';
 import { isModelEnabled } from './modelEnablementFilter';
+import { countReportParts, formatReportFollowUp } from './reportFolding';
 import {
   resolveProviderWorkflowCatalog,
   type ProviderWorkflowCatalog,
@@ -349,6 +350,52 @@ export class AIService {
     }
 
     return { providers };
+  }
+
+  /**
+   * Fold a report into the sender's newest still-pending report row for this
+   * recipient, if there is one. A busy recipient reads every queued report at
+   * its next turn anyway; one row per sender keeps a long backlog inside the
+   * per-turn coalescing cap and makes the backlog visible to the sender
+   * (NIM-7822). Returns null when there is no pending row to fold into.
+   */
+  public async foldReportIntoPending(
+    sessionId: string,
+    originSessionId: string,
+    prompt: string,
+  ): Promise<{ id: string; prompt: string; parts: number } | null> {
+    const { getQueuedPromptsStore } = await import('../RepositoryManager');
+    const folded = await getQueuedPromptsStore().appendToPendingReport(
+      sessionId,
+      originSessionId,
+      formatReportFollowUp(prompt, new Date()),
+    );
+    if (!folded) return null;
+    await this.publishQueueStateToSync(sessionId);
+    return { id: folded.id, prompt: folded.prompt, parts: countReportParts(folded.prompt) };
+  }
+
+  /**
+   * Queue a fired scheduled wakeup. Any earlier wakeup still pending for the
+   * session is superseded first: it fired while the session was busy, and the
+   * newer prompt carries the agent's latest plan. Without this a session whose
+   * turns outlast its heartbeat collects one stale "continue" row per
+   * heartbeat (NIM-7822).
+   */
+  public async queueWakeupPrompt(sessionId: string, prompt: string): Promise<{ id: string; superseded: string[] }> {
+    const { getQueuedPromptsStore } = await import('../RepositoryManager');
+    const superseded = await getQueuedPromptsStore().supersedePendingWakeups(
+      sessionId,
+      'Superseded by a later scheduled wakeup',
+    );
+    if (superseded.length > 0) {
+      logger.main.info(`[AIService] wakeup for ${sessionId} superseded ${superseded.length} pending wakeup row(s)`);
+    }
+    const queued = await this.queuePromptForSession(sessionId, prompt, undefined, {
+      promptOrigin: 'wakeup_resume',
+      promptProvenance: { actor: 'system', origin: 'automation' },
+    });
+    return { id: queued.id, superseded };
   }
 
   /**

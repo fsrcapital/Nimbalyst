@@ -1,9 +1,9 @@
+import { track } from '../../analytics/track';
 import { ProjectAppearancePanel } from './panels/ProjectAppearancePanel';
 import { SAVED_CREDENTIAL } from '../../../shared/providerCredentials';
 import { ProviderCredentialsPanel } from '../GlobalSettings/panels/ProviderCredentialsPanel';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import { usePostHog } from 'posthog-js/react';
 import { MaterialSymbol } from '@nimbalyst/runtime';
 import { getExtensionLoader } from '@nimbalyst/runtime';
 import { store } from '@nimbalyst/runtime/store';
@@ -279,7 +279,6 @@ export function SettingsView({
   marketplaceInstallRequest = null,
   onMarketplaceInstallRequestHandled,
 }: SettingsViewProps) {
-  const posthog = usePostHog();
   const developerMode = useAtomValue(developerModeAtom);
   const teamsConfigured = useAtomValue(teamsConfiguredAtom);
   const pgliteActive = useAtomValue(dbActiveBackendAtom) === 'pglite';
@@ -545,7 +544,7 @@ export function SettingsView({
         }
       }
 
-      posthog?.capture('ai_provider_configured', {
+      track('ai_provider_configured', {
         provider,
         modelCount: CLI_CATALOG_PROVIDERS.has(provider) ? 0 : models.length,
         action: enabled ? 'enabled' : 'disabled'
@@ -712,7 +711,7 @@ export function SettingsView({
 
           if (enabled) {
             const modelName = modelId.includes(':') ? modelId.split(':')[1] : modelId;
-            posthog?.capture('ai_model_selected', {
+            track('ai_model_selected', {
               provider: selectedCategory,
               modelName
             });

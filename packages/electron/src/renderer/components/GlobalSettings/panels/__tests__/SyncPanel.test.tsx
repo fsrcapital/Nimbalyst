@@ -4,9 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createStore, Provider } from 'jotai';
 
-vi.mock('posthog-js/react', () => ({
-  usePostHog: () => undefined,
-}));
+vi.mock('../../../../analytics/track', () => ({ track: vi.fn(), setTraits: vi.fn(), analyticsClient: { capture: vi.fn(), people: { set: vi.fn() } } }));
 vi.mock('@nimbalyst/runtime/ui/icons/MaterialSymbol', () => ({
   MaterialSymbol: ({ icon }: { icon: string }) => <span data-icon={icon} />,
 }));
@@ -50,6 +48,7 @@ import {
   type PersonalAccountSummary,
 } from '../../../../store/atoms/settingsDomains';
 import { SyncPanel } from '../SyncPanel';
+import { track } from '../../../../analytics/track';
 
 function account(overrides: Partial<PersonalAccountSummary> = {}): PersonalAccountSummary {
   return {
@@ -151,6 +150,24 @@ describe('SyncPanel', () => {
   });
 
   afterEach(() => cleanup());
+
+  it.each([
+    { section: 'mobile', button: 'Pair iPhone', target: 'ios', event: 'sync_qr_pairing_opened' },
+    { section: 'web', button: 'Pair Web App', target: 'web', event: 'web_app_qr_pairing_opened' },
+  ] as const)('opens the $target pairing modal and records its event', async ({ section, button, target, event }) => {
+    if (section === 'web') {
+      const { invoke, projectPath } = renderWebAccess({ authenticated: true });
+      fireEvent.click(await screen.findByTestId('sync-project-select-all'));
+      expect(invoke).toHaveBeenCalledWith('web-app:set-project-selection', [projectPath]);
+    } else {
+      renderPairingSection(section);
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: button }));
+
+    expect(screen.getByTestId('qr-pairing-modal').getAttribute('data-target')).toBe(target);
+    expect(track).toHaveBeenCalledWith(event);
+  });
 
   /**
    * With exactly one stored account the Account screen should read like a

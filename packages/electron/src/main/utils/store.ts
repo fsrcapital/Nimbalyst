@@ -8,6 +8,7 @@ import { execSync } from 'child_process';
 import { existsSync } from 'fs';
 import * as path from 'path';
 import { RecentItem, SessionState, SessionWindow } from '../types';
+import type { UpdateInstallAttempt } from '../services/updateInstallAttempt';
 import { logger } from './logger';
 import { type EffortLevel, type ThinkingMode, parseEffortLevel, parseThinkingMode } from '@nimbalyst/runtime/ai/server/effortLevels';
 import {
@@ -195,6 +196,7 @@ interface AppStoreSchema {
   prReviewDefaultGhAccount?: string;
   // Analytics
   analyticsEnabled?: boolean;
+  analyticsProvider?: 'posthog' | 'both' | 'usercurrent';
   // User onboarding
   userRole?: string; // The user's selected role (or 'skipped' if permanently dismissed)
   userEmail?: string; // Optional email provided during onboarding
@@ -304,6 +306,9 @@ interface AppStoreSchema {
   // Auto-update suppression (when user dismisses an update)
   updateDismissedVersion?: string;
   updateDismissedAt?: number;
+  // Last hand-off of a downloaded update to the installer, kept until a launch
+  // on a different version confirms it took. See services/updateInstallAttempt.ts.
+  updateInstallAttempt?: UpdateInstallAttempt;
   // Voice Mode settings
   voiceMode?: {
     enabled: boolean; // Master toggle for voice mode feature
@@ -2213,6 +2218,15 @@ export function setDefaultThinkingMode(mode: ThinkingMode): void {
 }
 
 // Analytics Settings
+export type AnalyticsProvider = 'posthog' | 'both' | 'usercurrent';
+export function getAnalyticsProvider(): AnalyticsProvider {
+  return getAppStore().get('analyticsProvider') ?? (process.env.NODE_ENV === 'development' ? 'both' : 'posthog');
+}
+export function setAnalyticsProvider(provider: AnalyticsProvider): void {
+  if (!['posthog', 'both', 'usercurrent'].includes(provider)) throw new Error('Invalid analytics provider');
+  getAppStore().set('analyticsProvider', provider);
+}
+
 export function isAnalyticsEnabled(): boolean {
   try {
     const enabled = getAppStore().get('analyticsEnabled', true); // Default to enabled

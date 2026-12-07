@@ -1,9 +1,9 @@
+import { track } from '../../../analytics/track';
 import { refreshOrganizationDirectory } from '../../../store/listeners/stytchAuthListeners';
 import { organizationDirectoryStateAtom } from '../../../store/atoms/settingsDomains';
 import { DeviceInventoryPanel } from './DeviceInventoryPanel';
 import { BotConnectionsPanel } from './BotConnectionsPanel';
 import React, { useState, useEffect } from 'react';
-import { usePostHog } from 'posthog-js/react';
 import { useAtom, useAtomValue } from 'jotai';
 import { MaterialSymbol } from '@nimbalyst/runtime/ui/icons/MaterialSymbol';
 import { QRPairingModal } from './QRPairingModal';
@@ -37,7 +37,6 @@ interface Project {
 export type PersonalSyncSection = 'accounts' | 'mobile' | 'web' | 'devices';
 
 export function SyncPanel({ section }: { section: PersonalSyncSection }) {
-  const posthog = usePostHog();
   const { confirm } = useDialog();
   const isDevelopment = import.meta.env.DEV;
 
@@ -161,9 +160,9 @@ export function SyncPanel({ section }: { section: PersonalSyncSection }) {
     setConfig(newConfig);
 
     if (next.enabled && !config.enabled) {
-      posthog?.capture('sync_enabled', { projectCount: next.enabledProjects.length });
+      track('sync_enabled', { projectCount: next.enabledProjects.length });
     } else if (!next.enabled && config.enabled) {
-      posthog?.capture('sync_disabled', { projectCount: 0 });
+      track('sync_disabled', { projectCount: 0 });
     }
 
     for (const path of docSyncTurnedOn) {
@@ -332,14 +331,14 @@ export function SyncPanel({ section }: { section: PersonalSyncSection }) {
         if (!approved) return;
         result = await window.electronAPI.stytch.signOut(true);
       }
-      if (result.success) posthog?.capture('sync_sign_out');
+      if (result.success) track('sync_sign_out');
     } catch (err) {
       console.error('Sign out error:', err);
     }
   };
 
   const handleAddAccount = async () => {
-    posthog?.capture('sync_add_account');
+    track('sync_add_account');
     dialogRef.current?.open(DIALOG_IDS.ACCOUNT_LOGIN, { mode: 'add-account' });
   };
 
@@ -360,7 +359,7 @@ export function SyncPanel({ section }: { section: PersonalSyncSection }) {
         result = await window.electronAPI.stytch.removeAccount(personalOrgId, true);
       }
       if (result.success) {
-        posthog?.capture('sync_remove_account');
+        track('sync_remove_account');
         loadAccounts();
       }
     } catch (err) {
@@ -372,19 +371,19 @@ export function SyncPanel({ section }: { section: PersonalSyncSection }) {
     if (!window.electronAPI?.stytch) return;
     setDeleteLoading(true);
     setDeleteError(null);
-    posthog?.capture('account_deletion_confirmed');
+    track('account_deletion_confirmed');
     try {
       const result = await window.electronAPI.stytch.deleteAccount(config.personalOrgId);
       if (result.success) {
-        posthog?.capture('account_deletion_completed');
+        track('account_deletion_completed');
         setShowDeleteConfirm(false);
         setDeleteConfirmText('');
       } else {
-        posthog?.capture('account_deletion_failed', { error: result.error });
+        track('account_deletion_failed', { error: result.error });
         setDeleteError(result.error || 'Failed to delete account');
       }
     } catch (err) {
-      posthog?.capture('account_deletion_failed', { error: String(err) });
+      track('account_deletion_failed', { error: String(err) });
       setDeleteError(String(err));
     } finally {
       setDeleteLoading(false);
@@ -663,7 +662,7 @@ export function SyncPanel({ section }: { section: PersonalSyncSection }) {
                       return;
                     }
                     setPairError(null);
-                    posthog?.capture('sync_qr_pairing_opened');
+                    track('sync_qr_pairing_opened');
                     setPairingTarget('ios');
                     setShowQRModal(true);
                   }}
@@ -715,7 +714,7 @@ export function SyncPanel({ section }: { section: PersonalSyncSection }) {
                   return;
                 }
                 setPairError(null);
-                posthog?.capture('web_app_qr_pairing_opened');
+                track('web_app_qr_pairing_opened');
                 setPairingTarget('web');
                 setShowQRModal(true);
               }}
@@ -947,7 +946,7 @@ export function SyncPanel({ section }: { section: PersonalSyncSection }) {
           {!showDeleteConfirm ? (
             <button
               onClick={() => {
-                posthog?.capture('account_deletion_started');
+                track('account_deletion_started');
                 setShowDeleteConfirm(true);
                 setDeleteError(null);
               }}
