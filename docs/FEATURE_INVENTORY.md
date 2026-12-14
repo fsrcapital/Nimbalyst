@@ -124,6 +124,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Model-aware reasoning effort selector, including Ultra for supported Codex models
 - Model selector (per-session or per-workstream)
 - Codex model list includes models reported by the bundled codex binary's catalog (`model/list`), so a model it supports appears before Nimbalyst's built-in list is updated
+- GPT-6.3 Astra is selectable in OpenAI Codex sessions, with a 272,000-token default context window and reasoning effort through Ultra
 - Context window usage display with pace tracking
 - Optional context-usage bar under each session-list row (session list menu, **Show context usage**, off by default; providers that report a context window only)
 - Files-edited sidebar with per-session scope

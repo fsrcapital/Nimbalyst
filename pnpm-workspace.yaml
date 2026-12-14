@@ -51,16 +51,16 @@ minimumReleaseAgeExclude:
   - '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.329'
   - '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.329'
   - '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.329'
-  # 2026-11-20: codex-sdk 0.171.0 (GPT-6.2 model catalog, approval and permission-profile fixes).
-  # Remove once it clears the cooldown (2026-11-23).
-  - '@openai/codex-sdk@0.171.0'
-  - '@openai/codex@0.171.0'
-  - '@openai/codex@0.171.0-darwin-arm64'
-  - '@openai/codex@0.171.0-darwin-x64'
-  - '@openai/codex@0.171.0-linux-arm64'
-  - '@openai/codex@0.171.0-linux-x64'
-  - '@openai/codex@0.171.0-win32-arm64'
-  - '@openai/codex@0.171.0-win32-x64'
+  # 2026-12-14: codex-sdk 0.177.4 (GPT-6.3 Astra model catalog).
+  # Remove once the SDK and platform binaries clear the cooldown (2026-12-16).
+  - '@openai/codex-sdk@0.177.4'
+  - '@openai/codex@0.177.4'
+  - '@openai/codex@0.177.4-darwin-arm64'
+  - '@openai/codex@0.177.4-darwin-x64'
+  - '@openai/codex@0.177.4-linux-arm64'
+  - '@openai/codex@0.177.4-linux-x64'
+  - '@openai/codex@0.177.4-win32-arm64'
+  - '@openai/codex@0.177.4-win32-x64'
   # 2026-11-20: Electron 45.4.1 (desktop runtime upgrade, published 2026-11-19 02:04 UTC).
   # Remove once it clears the cooldown (2026-11-22).
   - 'electron@45.4.1'

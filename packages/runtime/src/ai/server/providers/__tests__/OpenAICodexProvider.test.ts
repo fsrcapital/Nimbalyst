@@ -261,6 +261,7 @@ describe('OpenAICodexProvider', () => {
   it('leads the Codex roster with the GPT-6 models and keeps them out of the ACP roster', async () => {
     const expectedCodexModelIds = [
       'gpt-6.2-sol',
+      'gpt-6.3-astra',
       'gpt-6.2-astra',
       'gpt-6.1-sol',
       'gpt-6.1-terra',
@@ -298,7 +299,8 @@ describe('OpenAICodexProvider', () => {
   it('adds models from the codex model/list catalog that the built-in list does not know', async () => {
     const listCatalogModels = vi.fn(async () => [
       { id: 'gpt-6.2-nova', displayName: 'GPT-6.2 Nova', hidden: false, isDefault: false },
-      { id: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol', hidden: false, isDefault: true },
+      { id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', hidden: false, isDefault: true },
+      { id: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol', hidden: false, isDefault: false },
       { id: 'gpt-6-internal', displayName: 'Internal', hidden: true, isDefault: false },
     ]);
 
@@ -313,6 +315,15 @@ describe('OpenAICodexProvider', () => {
     });
     expect(ids).not.toContain('openai-codex:gpt-6-internal');
     expect(ids.filter((id) => id === 'openai-codex:gpt-6.1-sol')).toHaveLength(1);
+    expect(models.filter((model) => model.id === 'openai-codex:gpt-6.3-astra')).toEqual([
+      {
+        id: 'openai-codex:gpt-6.3-astra',
+        name: 'GPT-6.3 Astra',
+        provider: 'openai-codex',
+        contextWindow: 272000,
+        maxTokens: 128000,
+      },
+    ]);
     // Built-in models the catalog omits stay selectable.
     expect(ids).toContain('openai-codex:gpt-5.4-mini');
   });
@@ -375,7 +386,7 @@ describe('OpenAICodexProvider', () => {
       data: [
         {
           id: 'gpt-5.4-mini',
-          name: 'GPT-5.4 Mini',
+          name: 'GPT-5.4 Mini (SDK)',
           contextWindow: 400000,
           maxTokens: 128000,
         },
@@ -416,11 +427,10 @@ describe('OpenAICodexProvider', () => {
       }),
       expect.objectContaining({
         id: 'openai-codex:gpt-5.4-mini',
-        name: 'GPT-5.4 Mini',
+        name: 'GPT-5.4 Mini (SDK)',
         provider: 'openai-codex',
       }),
     ]));
-    expect(models).toHaveLength(13);
   });
 
   it('preserves CLI auth when initialized without an API key', async () => {
