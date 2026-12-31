@@ -51,7 +51,7 @@ import {
 } from '../../store/atoms/sessionFiles';
 import { registerSessionWorkspace, registerWorktreePath, loadInitialSessionFileState } from '../../store/listeners/fileStateListeners';
 import { workspaceRootPathsAtom } from '../../store/atoms/fileTree';
-import { isPathInWorkspace } from '../../../shared/pathUtils';
+import { getRelativeWorkspacePath, isPathInWorkspace } from '../../../shared/pathUtils';
 import { FilesScopeDropdown } from './FilesScopeDropdown';
 import { GitOperationsPanel } from './GitOperationsPanel';
 import { TodoPanel } from './TodoPanel';
@@ -71,18 +71,15 @@ function useWorkspaceFileFilter(committableRoots: string[]) {
 function useUncommittedFileFilter(
   sessionFilesGitStatus: Record<string, { status: string }>,
   workspacePath: string,
-  worktreePath?: string | null,
 ) {
   return useCallback((filePath: string): boolean => {
-    const effectiveWorkspacePath = worktreePath || workspacePath;
-    let relativePath = filePath;
-    if (filePath.startsWith(effectiveWorkspacePath)) {
-      relativePath = filePath.slice(effectiveWorkspacePath.length + 1);
-    }
-    const status = sessionFilesGitStatus[relativePath];
+    // Match the keys requested by refreshSessionGitStatus, including absolute
+    // paths for files in attached roots.
+    const statusKey = getRelativeWorkspacePath(filePath, workspacePath) ?? filePath;
+    const status = sessionFilesGitStatus[statusKey];
     // File has uncommitted changes if it has a status and status is not 'unchanged'
     return status !== undefined && status.status !== 'unchanged';
-  }, [sessionFilesGitStatus, workspacePath, worktreePath]);
+  }, [sessionFilesGitStatus, workspacePath]);
 }
 
 interface FilesEditedSidebarProps {
@@ -271,7 +268,7 @@ export const FilesEditedSidebar: React.FC<FilesEditedSidebarProps> = React.memo(
   };
 
   // Helper to check if a file has uncommitted git changes
-  const isFileUncommitted = useUncommittedFileFilter(sessionFilesGitStatus, workspacePath, worktreePath);
+  const isFileUncommitted = useUncommittedFileFilter(sessionFilesGitStatus, effectiveWorkspacePath);
 
   // Calculate total session files count (deduplicated by filepath)
   const totalSessionFilesCount = useMemo(() => {

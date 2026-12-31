@@ -39,18 +39,10 @@ import {
   AIModel,
   PermissionRequestContent,
   PermissionResponseContent,
-  CLAUDE_CODE_VARIANTS,
-  ModelIdentifier,
   resolveClaudeCodeModelVariant,
 } from '../types';
-import {
-  CLAUDE_CODE_VARIANT_VERSIONS,
-  CLAUDE_CODE_MODEL_LABELS,
-  CLAUDE_CODE_VARIANTS_WITH_1M,
-  CLAUDE_CODE_SAFE_FALLBACK_MODEL,
-  baseContextWindowForVariant,
-} from '../../modelConstants';
-import { withClaudeCustomModels } from '../../claudeCustomModels';
+import { CLAUDE_CODE_SAFE_FALLBACK_MODEL } from '../../modelConstants';
+import { getClaudeCodeModels } from './claudeCode/modelCatalog';
 import type { InterruptTurnResult } from '../AIProvider';
 import { isBedrockToolSearchError } from '../utils/errorDetection';
 import { AgentMessagesRepository } from '../../../storage/repositories/AgentMessagesRepository';
@@ -3690,43 +3682,8 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
     return prompt;
   }
 
-  /**
-   * Get Claude Code models.
-   * Returns standard models plus Sonnet 1M variant (access controlled by Anthropic).
-   */
-  static async getModels(workspacePath?: string): Promise<AIModel[]> {
-    const models: AIModel[] = [];
-
-    // Add models in desired order
-    for (const variant of CLAUDE_CODE_VARIANTS) {
-      // Base model. Current-gen variants run 1M natively at a flat price, so
-      // their base window is 1M; legacy/haiku stay 200k (see
-      // baseContextWindowForVariant / GitHub #825).
-      models.push({
-        id: ModelIdentifier.create('claude-code', variant).combined,
-        name: `Claude Agent · ${CLAUDE_CODE_MODEL_LABELS[variant]} ${CLAUDE_CODE_VARIANT_VERSIONS[variant]}`,
-        provider: 'claude-code' as const,
-        maxTokens: variant === 'sonnet' ? 128000 : 8192,
-        contextWindow: baseContextWindowForVariant(variant)
-      });
-
-      // Add a separate 1M (`-1m`) row only for variants that still gate 1M
-      // behind the suffix. Current-gen variants are excluded — their base row is
-      // already 1M, so a `-1m` row would be a redundant duplicate.
-      if ((CLAUDE_CODE_VARIANTS_WITH_1M as readonly string[]).includes(variant)) {
-        models.push({
-          id: ModelIdentifier.create('claude-code', `${variant}-1m`).combined,
-          name: `Claude Agent · ${CLAUDE_CODE_MODEL_LABELS[variant]} ${CLAUDE_CODE_VARIANT_VERSIONS[variant]} (1M)`,
-          provider: 'claude-code' as const,
-          maxTokens: 8192,
-          contextWindow: 1000000
-        });
-      }
-
-    }
-
-    // User-defined gateway models from Claude settings `modelPicker`.
-    return withClaudeCustomModels('claude-code', models, workspacePath);
+  static getModels(workspacePath?: string): Promise<AIModel[]> {
+    return getClaudeCodeModels('claude-code', workspacePath);
   }
 
   /**

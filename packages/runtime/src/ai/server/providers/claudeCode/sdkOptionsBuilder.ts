@@ -1,4 +1,4 @@
-import { managedClaudeEnvironment } from '../../../../electron/managedClaudeEnvironment';
+import { claudePlatformEnvironment, managedClaudeEnvironment } from '../../../../electron/managedClaudeEnvironment';
 /**
  * Builds the SDK options object for a Claude Code query() call.
  *
@@ -421,19 +421,7 @@ export async function buildSdkOptions(
   // the Claude native binary treats the mere presence of that variable as an
   // API-key auth signal, which can shadow a valid OAuth/CLI login and produce
   // "Authentication failed" even though accountInfo() succeeds in settings.
-  // Preserve only OS/runtime locations for a headless child. Repository MCP,
-  // hooks, endpoint overrides and unrelated host credentials are not inputs.
-  const platformKeys = new Set([
-    'PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT',
-    'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'USER', 'LOGNAME', 'SHELL',
-    'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
-    'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE', 'GIT_SSL_CAINFO',
-    'APPDATA', 'LOCALAPPDATA', 'SYSTEMDRIVE', 'HOMEDRIVE', 'HOMEPATH',
-    'PROGRAMFILES', 'PROGRAMFILES(X86)', 'NUMBER_OF_PROCESSORS', 'OS',
-  ]);
-  const inheritedEnv = explicitOnly
-    ? Object.fromEntries(Object.entries(process.env).filter(([key]) => platformKeys.has(key.toUpperCase())))
-    : process.env;
+  const inheritedEnv = explicitOnly ? claudePlatformEnvironment() : process.env;
   const { ANTHROPIC_API_KEY: _envAnthropicKey, OPENAI_API_KEY: _envOpenaiKey, ...sanitizedProcessEnv } = inheritedEnv;
   const { ANTHROPIC_API_KEY: _shellAnthropicKey, OPENAI_API_KEY: _shellOpenaiKey, ...sanitizedShellEnv } = explicitOnly ? {} : shellEnv;
   const { ANTHROPIC_API_KEY: _settingsAnthropicKey, OPENAI_API_KEY: _settingsOpenaiKey, ...sanitizedSettingsEnv } = explicitOnly ? {} : settingsEnv;

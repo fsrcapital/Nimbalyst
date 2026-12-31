@@ -123,6 +123,7 @@ Twelve built-in provider lanes, plus any agent an extension contributes. Every l
 - Suggested next prompt for Claude Code sessions (on by default, toggle under Agent Features): shown in the empty input after a turn you started, Tab fills it in; skipped for turns started by agents or automations
 - Model-aware reasoning effort selector, including Ultra for supported Codex models
 - Model selector (per-session or per-workstream)
+- Claude Agent and Claude Code CLI discover additional models from the bundled Claude Agent SDK, with built-in models available offline. Opus and Sonnet default to 5.6 and keep 5.5 selectable.
 - Codex model list includes models reported by the bundled codex binary's catalog (`model/list`), so a model it supports appears before Nimbalyst's built-in list is updated
 - GPT-6.3 Astra is selectable in OpenAI Codex sessions, with a 272,000-token default context window and reasoning effort through Ultra
 - Context window usage display with pace tracking

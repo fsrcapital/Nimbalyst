@@ -8,13 +8,17 @@ class BadgeLogicTest {
     @Test
     fun `model labels match the iOS ModelLabel tables`() {
         val cases = listOf(
-            Triple("claude-code", "claude-code:opus-1m", "Opus 5.5"),
+            Triple("claude-code", "claude-code:opus-1m", "Opus 5.6"),
             Triple("claude-code", "claude-opus-4-7", "Opus 4.7"),
             Triple("claude-code", "opus-4-6", "Opus 4.6"),
             Triple("claude-code", "claude-opus-5", "Opus 5"),
             Triple("claude-code", null, "Claude Agent"),
             Triple("claude-code", "mystery", "Claude Agent"),
-            Triple("claude-code-cli", "sonnet", "Sonnet 5.5"),
+            Triple("claude-code-cli", "sonnet", "Sonnet 5.6"),
+            Triple("claude-code", "sonnet-5-5", "Sonnet 5.5"),
+            Triple("claude-code-cli", "opus-5-5", "Opus 5.5"),
+            Triple("claude", "claude-opus-5-6", "Opus 5.6"),
+            Triple("claude", "claude-sonnet-5-6", "Sonnet 5.6"),
             Triple("claude-code-cli", null, "Claude Code CLI"),
             Triple("claude", "claude-sonnet-4-5-20250929", "Sonnet 4.5"),
             Triple("claude", "claude-haiku-4-5", "Haiku 4.5"),

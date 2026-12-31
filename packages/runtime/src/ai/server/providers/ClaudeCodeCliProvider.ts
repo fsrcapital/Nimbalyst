@@ -33,16 +33,8 @@ import {
   ProviderConfig,
   StreamChunk,
 } from '../types';
-import { ModelIdentifier } from '../ModelIdentifier';
-import { CLAUDE_CODE_VARIANTS } from '../types';
-import {
-  CLAUDE_CODE_VARIANT_VERSIONS,
-  CLAUDE_CODE_MODEL_LABELS,
-  CLAUDE_CODE_VARIANTS_WITH_1M,
-  DEFAULT_MODELS,
-  baseContextWindowForVariant,
-} from '../../modelConstants';
-import { withClaudeCustomModels } from '../../claudeCustomModels';
+import { DEFAULT_MODELS } from '../../modelConstants';
+import { getClaudeCodeModels } from './claudeCode/modelCatalog';
 import type { ProviderSessionData } from './ProviderSessionManager';
 
 export class ClaudeCodeCliProvider extends BaseAgentProvider {
@@ -76,37 +68,8 @@ export class ClaudeCodeCliProvider extends BaseAgentProvider {
     return { providerSessionId };
   }
 
-  /**
-   * Model catalog — shares the Claude variant set with `claude-code` but under
-   * the `claude-code-cli:` namespace so the two providers stay distinct in the
-   * registry and the per-session billing lock holds.
-   */
-  static async getModels(workspacePath?: string): Promise<AIModel[]> {
-    const models: AIModel[] = [];
-
-    for (const variant of CLAUDE_CODE_VARIANTS) {
-      models.push({
-        id: ModelIdentifier.create('claude-code-cli', variant).combined,
-        name: `Claude Code CLI · ${CLAUDE_CODE_MODEL_LABELS[variant]} ${CLAUDE_CODE_VARIANT_VERSIONS[variant]}`,
-        provider: 'claude-code-cli' as const,
-        maxTokens: variant === 'sonnet' ? 128000 : 8192,
-        // Current-gen variants run 1M natively (see baseContextWindowForVariant / #825).
-        contextWindow: baseContextWindowForVariant(variant),
-      });
-
-      if ((CLAUDE_CODE_VARIANTS_WITH_1M as readonly string[]).includes(variant)) {
-        models.push({
-          id: ModelIdentifier.create('claude-code-cli', `${variant}-1m`).combined,
-          name: `Claude Code CLI · ${CLAUDE_CODE_MODEL_LABELS[variant]} ${CLAUDE_CODE_VARIANT_VERSIONS[variant]} (1M)`,
-          provider: 'claude-code-cli' as const,
-          maxTokens: 8192,
-          contextWindow: 1000000,
-        });
-      }
-    }
-
-    // User-defined gateway models from Claude settings `modelPicker`.
-    return withClaudeCustomModels('claude-code-cli', models, workspacePath);
+  static getModels(workspacePath?: string): Promise<AIModel[]> {
+    return getClaudeCodeModels('claude-code-cli', workspacePath);
   }
 
   static getDefaultModel(): string {

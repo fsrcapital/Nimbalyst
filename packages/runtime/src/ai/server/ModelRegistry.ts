@@ -78,7 +78,7 @@ export class ModelRegistry {
   ): Promise<AIModel[]> {
     const cacheScope = this.getCacheScope(provider, workspacePath, baseUrl);
     const cached = this.catalogCache.get(cacheScope);
-    // Claude catalogs are a static list plus the user's Claude settings
+    // Claude caches SDK discovery separately and overlays the user's Claude settings
     // `modelPicker`; re-reading those small files on every request is what lets
     // an edit show up without a restart or a file watcher.
     const cacheMatchesRequest = cached?.apiKey === apiKey && !isClaudeCodeFamily(provider);

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { ClaudeProvider } from '../ClaudeProvider';
 
@@ -5,6 +6,16 @@ import { ClaudeProvider } from '../ClaudeProvider';
 // for `claude-opus-4-7`; sending it returns HTTP 400. The default model on
 // a fresh install is Opus 4.7, so every new user hit a misleading "Test
 // Connection: Failed" until they switched to Sonnet.
+
+it('offers both 5.6 and 5.5 through Claude Chat and defaults to Opus 5.6', () => {
+  expect(ClaudeProvider.getDefaultModel()).toBe('claude:claude-opus-5-6');
+  const ids = ClaudeProvider.getModels().map(model => model.id);
+  for (const family of ['opus', 'sonnet']) {
+    expect(ids).toContain(`claude:claude-${family}-5-6`);
+    expect(ids).toContain(`claude:claude-${family}-5-5`);
+    expect(ClaudeProvider.supportsTemperature(`claude-${family}-5-6`)).toBe(false);
+  }
+});
 
 describe('ClaudeProvider.supportsTemperature', () => {
   describe('rejects temperature for Opus 4.7+', () => {

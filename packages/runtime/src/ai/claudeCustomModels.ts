@@ -82,7 +82,7 @@ export function getClaudeCustomModelOption(model: string): ClaudeCustomModelOpti
 
 /**
  * Built-in variant implied by a `behavesAs` id: `claude-opus-4-8` -> `opus-4-8`,
- * `claude-sonnet-5-5` -> `sonnet`. Undefined when unrecognized.
+ * `claude-sonnet-5-6` -> `sonnet`. Undefined when unrecognized.
  */
 export function variantForBehavesAs(behavesAs: string | undefined): ClaudeCodeVariant | undefined {
   if (!behavesAs) return undefined;
@@ -181,13 +181,17 @@ export async function withClaudeCustomModels(
   provider: 'claude-code' | 'claude-code-cli',
   builtIns: AIModel[],
   workspacePath: string | undefined,
+  discover?: () => Promise<readonly ClaudeCustomModelOption[]>,
 ): Promise<AIModel[]> {
   const picker = pickerSource ? await pickerSource(workspacePath) : EMPTY_PICKER;
-  if (picker.options.length === 0) return builtIns;
-  registerClaudeCustomModelOptions(picker.options);
+  const configured = new Set(picker.options.map(option => option.model));
+  const discovered = discover && !picker.replaceBuiltInOptions ? await discover() : [];
+  const options = [...picker.options, ...discovered.filter(option => !configured.has(option.model))];
+  if (options.length === 0) return builtIns;
+  registerClaudeCustomModelOptions(options);
 
   const prefix = provider === 'claude-code-cli' ? 'Claude Code CLI' : 'Claude Agent';
-  const custom: AIModel[] = picker.options.map((option) => {
+  const custom: AIModel[] = options.map((option) => {
     const variant = variantForBehavesAs(option.behavesAs);
     return {
       id: `${provider}:${toClaudeCustomModelSegment(option.model)}`,

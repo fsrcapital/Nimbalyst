@@ -17,9 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 <!-- Changes to existing functionality go here -->
+- Claude Agent and Claude Code CLI default to Opus and Sonnet 5.6, keep 5.5 selectable, and offer additional models reported by the bundled Claude Agent SDK.
 
 ### Fixed
 <!-- Bug fixes go here -->
+- On Windows, the Uncommitted Session Edits sidebar now shows changed files when their paths use Windows separators.
 - On iOS, updating a session in the sidebar no longer scans unrelated session history in the same project.
 - The desktop no longer tries to store a prompt queued from the phone for a session it does not have, which failed with a FOREIGN KEY error on every sync. When sync still lists a deleted session as hosted by that desktop, the desktop sends the delete again so the phone removes the session and its queued prompt (#2064).
 - Local wiki documents in Tracker can open Windows drive-letter and network-share paths without prepending the project folder (#2053).
